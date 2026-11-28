@@ -221,7 +221,7 @@ names the replica requirement.
 - Root WI: #121
 - Surfaces: Rust API: `keep::raft` - raft-runtime-backed state machine for
   primary/replica convergence.; K8s: StatefulSet - stable network identity and
-  PVC-backed replica pods.; HTTP: future raft network - primary write ownership
+  PVC-backed replica pods.; HTTP: raft peer network over h2c - primary write ownership
   with replica failover.
 - Gate — stability: `cargo test -p keep --features raft --test it raft_node::` - current raft
   state-machine conformance
