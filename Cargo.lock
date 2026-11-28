@@ -1894,7 +1894,7 @@ dependencies = [
 
 [[package]]
 name = "keep"
-version = "0.4.13"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1937,7 +1937,7 @@ dependencies = [
 
 [[package]]
 name = "keep-access"
-version = "0.4.13"
+version = "0.8.0"
 dependencies = [
  "axum",
  "claim-token",
@@ -1946,7 +1946,7 @@ dependencies = [
 
 [[package]]
 name = "keep-client"
-version = "0.4.13"
+version = "0.8.0"
 dependencies = [
  "keep-shared-kernel",
  "reqwest",
@@ -1957,7 +1957,7 @@ dependencies = [
 
 [[package]]
 name = "keep-commands"
-version = "0.4.13"
+version = "0.8.0"
 dependencies = [
  "axum",
  "claim-token",
@@ -1981,7 +1981,7 @@ dependencies = [
 
 [[package]]
 name = "keep-keyspace"
-version = "0.4.13"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2004,7 +2004,7 @@ dependencies = [
 
 [[package]]
 name = "keep-operator"
-version = "0.4.13"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "k8s-openapi",
@@ -2022,7 +2022,7 @@ dependencies = [
 
 [[package]]
 name = "keep-release-gate"
-version = "0.4.13"
+version = "0.8.0"
 dependencies = [
  "flate2",
  "regex",
@@ -2034,7 +2034,7 @@ dependencies = [
 
 [[package]]
 name = "keep-replication"
-version = "0.4.13"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2052,7 +2052,7 @@ dependencies = [
 
 [[package]]
 name = "keep-shared-kernel"
-version = "0.4.13"
+version = "0.8.0"
 dependencies = [
  "crc32fast",
  "peer-tls",
@@ -2066,7 +2066,7 @@ dependencies = [
 
 [[package]]
 name = "keep-storage"
-version = "0.4.13"
+version = "0.8.0"
 dependencies = [
  "bincode",
  "crc32fast",
