@@ -15,7 +15,7 @@ members = [
 default-members = ["crates/keep"]
 
 [workspace.package]
-version = "0.4.13"
+version = "0.8.0"
 authors = ["Faberline contributors"]
 edition = "2021"
 license = "MIT"
@@ -23,14 +23,14 @@ repository = "https://github.com/faberline/keep"
 
 [workspace.dependencies]
 # Internal keep crates
-keep-access = { path = "crates/keep-access", version = "0.4.13" }
-keep-client = { path = "crates/keep-client", version = "0.4.13" }
-keep-commands = { path = "crates/keep-commands", version = "0.4.13" }
-keep-keyspace = { path = "crates/keep-keyspace", version = "0.4.13" }
-keep-operator = { path = "crates/keep-operator", version = "0.4.13" }
-keep-replication = { path = "crates/keep-replication", version = "0.4.13" }
-keep-shared-kernel = { path = "crates/keep-shared-kernel", version = "0.4.13" }
-keep-storage = { path = "crates/keep-storage", version = "0.4.13" }
+keep-access = { path = "crates/keep-access", version = "0.8.0" }
+keep-client = { path = "crates/keep-client", version = "0.8.0" }
+keep-commands = { path = "crates/keep-commands", version = "0.8.0" }
+keep-keyspace = { path = "crates/keep-keyspace", version = "0.8.0" }
+keep-operator = { path = "crates/keep-operator", version = "0.8.0" }
+keep-replication = { path = "crates/keep-replication", version = "0.8.0" }
+keep-shared-kernel = { path = "crates/keep-shared-kernel", version = "0.8.0" }
+keep-storage = { path = "crates/keep-storage", version = "0.8.0" }
 
 # Shared faberline/core crates
 build-stamp = { git = "https://github.com/faberline/core", tag = "v0.5.5" }

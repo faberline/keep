@@ -26,7 +26,7 @@ Build the release image. The build argument selects the published release
 (this is the form in the header of `Dockerfile.release`):
 
 ```bash
-docker build -f Dockerfile.release --build-arg KEEP_VERSION=keep@0.4.13 -t keep:local .
+docker build -f Dockerfile.release --build-arg KEEP_VERSION=keep@0.8.0 -t keep:local .
 ```
 
 Run it in memory. The image has no `/data` directory that the non-root user
