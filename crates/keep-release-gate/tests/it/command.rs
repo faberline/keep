@@ -400,7 +400,7 @@ fn verify_release_contract_refusal_exit_1() {
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
         let text = std::fs::read_to_string(source.join(relative)).unwrap();
         let text = if relative == ".github/workflows/keep-release.yml" {
-            let from = "service-release.yml@eddb20c39f82655f1b41348230f5bb0925827122";
+            let from = "service-release.yml@4418dec403edb539db4385418c78e2ed607b5843";
             assert!(text.contains(from));
             text.replacen(from, "service-release.yml@main", 1)
         } else {
