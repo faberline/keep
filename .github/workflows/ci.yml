@@ -52,7 +52,7 @@ jobs:
         with:
           tool: cargo-llvm-cov@0.9.1
       - run: cargo llvm-cov --workspace --locked --json --summary-only --output-path target/coverage.json
-      - uses: faberline/aw/.github/actions/coverage@40ea346f14deda469089bb104d969624d4f924c6 # S8
+      - uses: faberline/aw/.github/actions/coverage@4418dec403edb539db4385418c78e2ed607b5843 # S8
         with:
           summary: target/coverage.json
       - run: cargo test --locked --workspace --doc
@@ -88,7 +88,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo install --locked --git https://github.com/faberline/aw --rev df440b3884f52569a2facf1eecdb12275ae77c33 --root "$RUNNER_TEMP/aw" aw
+          cargo install --locked --git https://github.com/faberline/aw --rev 4418dec403edb539db4385418c78e2ed607b5843 --root "$RUNNER_TEMP/aw" aw
       - name: aw release contract
         shell: bash
         run: |

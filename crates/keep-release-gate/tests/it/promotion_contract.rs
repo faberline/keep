@@ -45,7 +45,7 @@ fn passing_real_workflow() {
 fn unpinned_shared_workflow_refused() {
     let text = mutate(
         &workflow(),
-        "service-release.yml@eddb20c39f82655f1b41348230f5bb0925827122",
+        "service-release.yml@4418dec403edb539db4385418c78e2ed607b5843",
         "service-release.yml@main",
     );
     assert_eq!(
