@@ -7,8 +7,9 @@
 #   podManagementPolicy Parallel (raft members start together; OrderedReady
 #   would wait for a quorum that never starts), and the raft env of keep.
 # - nodeSelector + toleration: run only on pool-keep-server (aw's
-#   infra/gke-test/pools.yaml: e2-standard-4, because keep requests 2 CPU).
-#   The pool needs max_nodes >= 3, one node per replica (faberline/aw PR 582).
+#   infra/gke-test/pools.yaml: n4-standard-2, 2 vCPU and 8 GB). The requests
+#   below (1 CPU, 3Gi) leave room for the GKE system pods, so one replica fits
+#   one node. The pool needs max_nodes >= 3, one node per replica (faberline/aw PR 582).
 # - One pod per node: a required pod anti-affinity that matches every pod of
 #   the namespace, so each replica has a node of its own.
 # - Requests without limits: the base sets limits for real clusters; the
@@ -58,6 +59,15 @@ patches:
     patch: |-
       - op: remove
         path: /spec/template/spec/containers/0/resources/limits
+  - target:
+      kind: StatefulSet
+      name: keep
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/requests
+        value:
+          cpu: "1"
+          memory: 3Gi
   - target:
       kind: StatefulSet
       name: keep

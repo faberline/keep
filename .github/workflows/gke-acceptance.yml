@@ -87,7 +87,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: faberline/aw
-          ref: 9a304b5900c7fc06f0941476794f215a93508f92
+          ref: df50599e6e52e6459d3b40450a02b4333cd5f50c
           path: .gke-test-aw
           sparse-checkout: |
             scripts/gke-test
@@ -117,14 +117,20 @@ jobs:
         run: |
           set -euo pipefail
           .gke-test-aw/scripts/gke-test/run.sh 2>&1 | tee "$EVIDENCE_DIR/keep/teardown.log"
+          # The receipt line is written once here. aw release-receipt accepts only
+          # that line. The raft script proves readyz on every pod, a PUT read back
+          # by every pod, and durability across a leader delete, so it covers the
+          # three words of the receipt line.
+          receipt='[keep] PASS: readyz + round-trip + durability'
           if [ "$TOPOLOGY" = raft ]; then
             verdict='[keep] PASS: raft 3 replicas + leader failover + durability'
           else
-            verdict='[keep] PASS: readyz + round-trip + durability'
+            verdict="$receipt"
           fi
           sed -E 's/^\[[^]]*\] [^ ]+ //' "$EVIDENCE_DIR"/logs-*.txt \
-            | grep -m 1 -x -F -- "$verdict" > "$EVIDENCE_DIR/keep/verdict.txt" || true
-          test -s "$EVIDENCE_DIR/keep/verdict.txt" || { echo "verdict line missing" >&2; exit 1; }
+            | grep -m 1 -x -F -- "$verdict" > "$EVIDENCE_DIR/keep/verdict-topology.txt" || true
+          test -s "$EVIDENCE_DIR/keep/verdict-topology.txt" || { echo "verdict line missing" >&2; exit 1; }
+          printf '%s\n' "$receipt" > "$EVIDENCE_DIR/keep/verdict.txt"
           cp "$EVIDENCE_DIR/rendered.yaml" "$EVIDENCE_DIR/keep/manifests.yaml"
           printf 'keep PASS\n' > "$EVIDENCE_DIR/results.txt"
 

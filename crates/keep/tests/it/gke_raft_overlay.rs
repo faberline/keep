@@ -106,3 +106,80 @@ fn ci_renders_raft_overlay() {
         "ci.yml does not shellcheck verify-raft.sh"
     );
 }
+
+#[test]
+fn acceptance_workflow_pins_current_aw_ref() {
+    let workflow = read(".github/workflows/gke-acceptance.yml");
+    assert!(
+        workflow.contains("df50599e6e52e6459d3b40450a02b4333cd5f50c"),
+        "gke-acceptance.yml does not pin the current aw revision df50599"
+    );
+    assert!(
+        !workflow.contains("9a304b5900c7fc06f0941476794f215a93508f92"),
+        "gke-acceptance.yml still pins the old aw revision 9a304b5"
+    );
+}
+
+#[test]
+fn acceptance_workflow_writes_receipt_verdict() {
+    let workflow = read(".github/workflows/gke-acceptance.yml");
+    assert!(
+        workflow.contains("verdict-topology.txt"),
+        "gke-acceptance.yml does not keep the topology verdict in verdict-topology.txt"
+    );
+    assert!(
+        workflow.contains("[keep] PASS: readyz + round-trip + durability"),
+        "gke-acceptance.yml lacks the receipt verdict line"
+    );
+    assert!(
+        workflow.contains("raft 3 replicas + leader failover + durability"),
+        "gke-acceptance.yml lost the raft verdict line"
+    );
+}
+
+#[test]
+fn raft_overlay_requests_fit_n4_standard_2() {
+    let overlay = read("k8s/overlays/gke-test-raft/kustomization.yaml");
+    assert!(
+        overlay.contains("path: /spec/template/spec/containers/0/resources/requests"),
+        "raft overlay does not replace the container requests"
+    );
+    assert!(
+        overlay.contains("cpu: \"1\"") && overlay.contains("memory: 3Gi"),
+        "raft overlay requests do not fit an n4-standard-2 node (cpu 1, memory 3Gi)"
+    );
+    assert!(
+        !overlay.contains("e2-standard-4"),
+        "raft overlay header still names the old pool machine e2-standard-4"
+    );
+    assert!(
+        overlay.contains("faberline.dev/pool: keep-server")
+            && overlay.contains("value: keep-server"),
+        "raft overlay does not select the keep-server pool"
+    );
+    let job = read("k8s/gke-test-job-raft/job.yaml");
+    assert!(
+        job.contains("imagePullSecrets") && job.contains("ghcr-pull"),
+        "raft client Job does not use the ghcr-pull pull secret"
+    );
+}
+
+#[test]
+fn release_doc_names_the_receipt_commands() {
+    let doc = read("docs/product/release.md");
+    for needle in [
+        "aw release-receipt --app keep --backend gke-acceptance",
+        "--evidence-dir",
+        "--gh-run",
+        "--candidate-manifest",
+        "keep-gke-receipt.json.sha256",
+        "gke_receipt_b64",
+        "gke_receipt_sidecar_sha256",
+        "sha256sum keep-gke-receipt.json | cut -d ' ' -f 1",
+    ] {
+        assert!(
+            doc.contains(needle),
+            "docs/product/release.md does not name `{needle}`"
+        );
+    }
+}
