@@ -31,8 +31,8 @@ gh run download <candidate_run_id> --repo faberline/keep -n keep-release-candida
 gh run download <acceptance_run_id> --repo faberline/keep -n gke-acceptance-evidence-<acceptance_run_id>-<acceptance_run_attempt> -D evidence
 gh run view <acceptance_run_id> --repo faberline/keep --json databaseId,attempt,conclusion,status,url,headSha,event,workflowName,displayTitle,jobs > gh-run.json
 aw release-receipt --app keep --backend gke-acceptance --candidate-manifest candidate/final-candidate-manifest.json --gh-run gh-run.json --evidence-dir evidence --output keep-gke-receipt.json
-sha256sum keep-gke-receipt.json
-sha256sum keep-gke-receipt.json.sha256
+sha256sum keep-gke-receipt.json | cut -d ' ' -f 1
+sha256sum keep-gke-receipt.json.sha256 | cut -d ' ' -f 1
 base64 -w0 keep-gke-receipt.json
 base64 -w0 keep-gke-receipt.json.sha256
 ```
@@ -41,8 +41,11 @@ base64 -w0 keep-gke-receipt.json.sha256
 
 The four last commands give the four receipt values, in this order:
 
-1. The first `sha256sum` (of `keep-gke-receipt.json`) is `gke_receipt_sha256`.
-2. The second `sha256sum` (of `keep-gke-receipt.json.sha256`) is `gke_receipt_sidecar_sha256`.
+1. The first `sha256sum` line (of `keep-gke-receipt.json`) is `gke_receipt_sha256`.
+2. The second `sha256sum` line (of `keep-gke-receipt.json.sha256`) is `gke_receipt_sidecar_sha256`.
+
+Each `sha256sum` line prints only the 64 lowercase hex characters of the
+hash, because `cut` removes the file name. Enter that value as it is.
 3. The first `base64` output is `gke_receipt_b64`.
 4. The second `base64` output is `gke_receipt_sidecar_b64`.
 

@@ -175,6 +175,7 @@ fn release_doc_names_the_receipt_commands() {
         "keep-gke-receipt.json.sha256",
         "gke_receipt_b64",
         "gke_receipt_sidecar_sha256",
+        "sha256sum keep-gke-receipt.json | cut -d ' ' -f 1",
     ] {
         assert!(
             doc.contains(needle),
