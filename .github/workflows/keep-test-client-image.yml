@@ -1,0 +1,109 @@
+# Per-commit GHCR dev/test client image for keep — internal acceptance ONLY.
+#
+# The test client of the GKE acceptance Jobs: bash, curl, jq and a checked
+# kubectl (Dockerfile.test-client). It is built from the small Alpine base,
+# not from the keep workspace, so it has no Rust build.
+# Same scheme as keep-test-image.yml: sha-<git12> tags on the dev/test line
+# only, digest-pinned by consumers, pruned by the test-image cleanup.
+#
+# `workflow_call` outputs mirror the publish job's outputs so
+# gke-acceptance.yml can consume the pinned image directly.
+name: keep-test-client-image
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: >-
+          Git ref (branch, tag, or commit SHA) to build. Leave empty to
+          default to the ref that triggered this dispatch.
+        required: false
+        default: ""
+  workflow_call:
+    inputs:
+      ref:
+        description: >-
+          Git ref (branch, tag, or commit SHA) to build. Leave empty to
+          default to the ref that triggered this call.
+        required: false
+        default: ""
+        type: string
+    outputs:
+      image:
+        description: >-
+          Pushed dev/test client image pinned by digest, e.g.
+          ghcr.io/<owner>/keep-test-client:sha-<git12>@sha256:<digest>.
+        value: ${{ jobs.publish.outputs.image }}
+      digest:
+        description: Pushed client image digest (sha256:...).
+        value: ${{ jobs.publish.outputs.digest }}
+      tag:
+        description: Pushed client image tag without the digest (sha-<git12> line).
+        value: ${{ jobs.publish.outputs.tag }}
+
+permissions:
+  packages: write
+  contents: read
+
+jobs:
+  publish:
+    name: build + publish ghcr test client image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      image: ${{ steps.digest.outputs.image }}
+      digest: ${{ steps.push.outputs.digest }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Resolve commit SHA and image tag
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          full_sha="$(git rev-parse HEAD)"
+          git12="${full_sha:0:12}"
+          tag="ghcr.io/${{ github.repository_owner }}/keep-test-client:sha-${git12}"
+          echo "git12=${git12}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push test client image
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.test-client
+          platforms: linux/amd64
+          push: true
+          # Dev/test line only: never a floating tag or a semver tag here.
+          tags: ${{ steps.ver.outputs.tag }}
+          cache-from: type=gha,scope=keep-test-client-image
+          cache-to: type=gha,mode=max,scope=keep-test-client-image
+
+      - name: Record pushed digest
+        id: digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="${{ steps.ver.outputs.tag }}@${{ steps.push.outputs.digest }}"
+          echo "image=${image}" >> "$GITHUB_OUTPUT"
+          {
+            echo "### keep dev/test client image pushed"
+            echo
+            echo '```text'
+            echo "${image}"
+            echo '```'
+            echo
+            echo "Internal acceptance use ONLY — never hand this tag to users."
+          } >> "$GITHUB_STEP_SUMMARY"
