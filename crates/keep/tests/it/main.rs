@@ -30,5 +30,6 @@ mod server_lifecycle_readiness;
 mod sift_agnostic_telemetry;
 mod spec_cli;
 mod structured_stdout_traceparent;
+mod test_client_image;
 mod test_image_raft;
 mod upgrade_baseline;
