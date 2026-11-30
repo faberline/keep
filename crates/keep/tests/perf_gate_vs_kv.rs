@@ -7,7 +7,7 @@
 //! The gate fails closed on malformed cells.
 
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 use std::str::FromStr;
 
@@ -23,6 +23,7 @@ const RATCHET_PEERS: [&str; 2] = ["redis", "dragonfly"];
 /// keep 4-core vs keep 1-core throughput (report-only scaling cells).
 const SCALING_PEER: &str = "keep-1c";
 const SERVER_NAME: &str = "keep-perf-srv";
+const DEFAULT_RETRY_TRIALS: usize = 7;
 
 // ===========================================================================
 // Judging logic (pure)
@@ -213,6 +214,8 @@ struct Outcome {
     /// Ratchet cells below threshold while keep itself was noisy (CV > max_cv):
     /// still a failure, reported apart so a rerun is the first response.
     unstable: Vec<String>,
+    /// Cell keys of every ratchet cell below threshold (regressions and unstable ones).
+    failed: Vec<String>,
     /// Anything that makes the verdict untrustworthy (fail closed).
     errors: Vec<String>,
 }
@@ -275,6 +278,7 @@ fn evaluate(baseline: &Value, host: &str, measured: &BTreeMap<String, Measured>)
                 m.ratio
             )),
             Ok(Verdict::Fail { threshold }) => {
+                out.failed.push(key.clone());
                 out.lines.push(format!(
                     "{key:<34} {:>8.3} {threshold:>8.3}  FAIL{flag}",
                     m.ratio
@@ -460,6 +464,32 @@ fn values(reports: &[Value], phase: &str, metric: Metric) -> Option<Vec<f64>> {
         .iter()
         .map(|r| phase_value(r, phase, metric))
         .collect()
+}
+
+/// What to measure again after a failed first pass: (tier, cores) -> targets.
+/// Each failed cell adds its peer and `keep`. A key that does not parse and a
+/// cell of the scaling peer (`SCALING_PEER`, report-only) are skipped.
+fn retry_plan(failed: &[String]) -> BTreeMap<(String, u32), BTreeSet<String>> {
+    let mut plan: BTreeMap<(String, u32), BTreeSet<String>> = BTreeMap::new();
+    for key in failed {
+        let Ok(id) = parse_cell_key(key) else {
+            continue;
+        };
+        if id.peer == SCALING_PEER {
+            continue;
+        }
+        let targets = plan.entry((id.tier.to_string(), id.cores)).or_default();
+        targets.insert("keep".to_string());
+        targets.insert(id.peer.to_string());
+    }
+    plan
+}
+
+/// Appends the reports of `extra` to `base`, per (tier, cores, target) key.
+fn merge_runs(base: &mut Runs, extra: Runs) {
+    for (key, mut reports) in extra {
+        base.entry(key).or_default().append(&mut reports);
+    }
 }
 
 fn build_measured(runs: &Runs) -> BTreeMap<String, Measured> {
@@ -1089,6 +1119,144 @@ fn trial_order_gives_each_target_every_trial() {
     }
 }
 
+#[test]
+fn evaluate_lists_failed_cells() {
+    let baseline = synthetic_baseline(json!({
+        "ram/1c/CAS/ops/dragonfly": { "gate": "ratchet", "baseline": 1.0, "min_ratio": 0.8 },
+        "ram/1c/SET/ops/redis": { "gate": "ratchet", "baseline": 1.0, "min_ratio": 0.8 }
+    }));
+    let measured = BTreeMap::from([
+        ("ram/1c/CAS/ops/dragonfly".to_string(), m(0.5)),
+        ("ram/1c/SET/ops/redis".to_string(), m(0.9)),
+    ]);
+    let out = evaluate(&baseline, "h", &measured);
+    assert_eq!(out.failed, vec!["ram/1c/CAS/ops/dragonfly".to_string()]);
+    assert_eq!(out.regressions.len(), 1);
+
+    // A noisy keep turns the same failure into UNSTABLE; the cell is still failed.
+    let mut noisy = m(0.5);
+    noisy.keep_cv = 0.25;
+    let measured = BTreeMap::from([
+        ("ram/1c/CAS/ops/dragonfly".to_string(), noisy),
+        ("ram/1c/SET/ops/redis".to_string(), m(0.9)),
+    ]);
+    let out = evaluate(&baseline, "h", &measured);
+    assert_eq!(out.failed, vec!["ram/1c/CAS/ops/dragonfly".to_string()]);
+    assert!(out.regressions.is_empty() && out.unstable.len() == 1);
+
+    let measured = BTreeMap::from([
+        ("ram/1c/CAS/ops/dragonfly".to_string(), m(0.9)),
+        ("ram/1c/SET/ops/redis".to_string(), m(0.9)),
+    ]);
+    assert!(evaluate(&baseline, "h", &measured).failed.is_empty());
+}
+
+#[test]
+fn retry_plan_groups_failed_cells_by_tier_and_cores() {
+    let failed: Vec<String> = [
+        "ram/1c/CAS/ops/dragonfly",
+        "ram/1c/GET/p99/dragonfly",
+        "ram/1c/SET/ops/redis",
+        "tiered/4c/CAS/ops/redis",
+        "ram/4c/CAS/ops/keep-1c",
+        "garbage",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let plan = retry_plan(&failed);
+    assert_eq!(plan.len(), 2, "{plan:?}");
+    let ram_1c: BTreeSet<String> = ["keep", "dragonfly", "redis"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let tiered_4c: BTreeSet<String> = ["keep", "redis"].iter().map(|s| s.to_string()).collect();
+    assert_eq!(plan[&("ram".to_string(), 1)], ram_1c);
+    assert_eq!(plan[&("tiered".to_string(), 4)], tiered_4c);
+    assert!(retry_plan(&[]).is_empty());
+}
+
+#[test]
+fn merge_runs_appends_reports_per_key() {
+    let rep = || report("keep", "ram", true, 0, 1.0, 1);
+    let keep_key = ("ram".to_string(), 1, "keep".to_string());
+    let peer_key = ("ram".to_string(), 1, "dragonfly".to_string());
+    let mut base: Runs = BTreeMap::from([(keep_key.clone(), vec![rep(), rep()])]);
+    let extra: Runs = BTreeMap::from([
+        (keep_key.clone(), vec![rep(), rep(), rep()]),
+        (peer_key.clone(), vec![rep()]),
+    ]);
+    merge_runs(&mut base, extra);
+    assert_eq!(base.len(), 2);
+    assert_eq!(base[&keep_key].len(), 5);
+    assert_eq!(base[&peer_key].len(), 1);
+}
+
+/// `n` identical trial reports of `target` at `ops` ops/s on the ram tier, 1 core.
+fn ram_trials(target: &str, ops: f64, n: usize) -> Vec<Value> {
+    (0..n)
+        .map(|_| report(target, "ram", true, 0, ops, 100))
+        .collect()
+}
+
+fn ram_1c_runs(keep: Vec<Value>, dragonfly: Vec<Value>) -> Runs {
+    BTreeMap::from([
+        (("ram".to_string(), 1, "keep".to_string()), keep),
+        (("ram".to_string(), 1, "dragonfly".to_string()), dragonfly),
+    ])
+}
+
+#[test]
+fn retry_pools_trials_and_noise_passes() {
+    let key = "ram/1c/CAS/ops/dragonfly";
+    let baseline = synthetic_baseline(json!({
+        key: { "gate": "ratchet", "baseline": 0.44, "min_ratio": 0.35 }
+    }));
+    // First pass: keep is slow on this runner (17000 vs 50000 ops/s, ratio 0.34).
+    let mut runs = ram_1c_runs(
+        ram_trials("keep", 17000.0, 7),
+        ram_trials("dragonfly", 50000.0, 7),
+    );
+    let out = evaluate(&baseline, "h", &build_measured(&runs));
+    assert_eq!(out.failed, vec![key.to_string()], "{out:?}");
+
+    // Retry: keep is at 25000 ops/s. The pooled median is (17000 + 25000) / 2 = 21000.
+    merge_runs(
+        &mut runs,
+        ram_1c_runs(
+            ram_trials("keep", 25000.0, 7),
+            ram_trials("dragonfly", 50000.0, 7),
+        ),
+    );
+    let measured = build_measured(&runs);
+    assert!((measured[key].ratio - 0.42).abs() < 1e-9, "{measured:?}");
+    let out = evaluate(&baseline, "h", &measured);
+    assert!(out.passed(), "{out:?}");
+    assert!(out.failed.is_empty(), "{out:?}");
+}
+
+#[test]
+fn retry_keeps_a_real_regression_failing() {
+    let key = "ram/1c/CAS/ops/dragonfly";
+    let baseline = synthetic_baseline(json!({
+        key: { "gate": "ratchet", "baseline": 0.44, "min_ratio": 0.35 }
+    }));
+    let mut runs = ram_1c_runs(
+        ram_trials("keep", 17000.0, 7),
+        ram_trials("dragonfly", 50000.0, 7),
+    );
+    merge_runs(
+        &mut runs,
+        ram_1c_runs(
+            ram_trials("keep", 17000.0, 7),
+            ram_trials("dragonfly", 50000.0, 7),
+        ),
+    );
+    let out = evaluate(&baseline, "h", &build_measured(&runs));
+    assert!(!out.passed(), "{out:?}");
+    assert_eq!(out.failed, vec![key.to_string()], "{out:?}");
+}
+
 // ===========================================================================
 // Live gate (Docker)
 // ===========================================================================
@@ -1454,6 +1622,124 @@ fn dockerfile_bench_documents_the_gate_image() {
     assert!(df.contains("KeyDB"), "competitor list missing");
 }
 
+/// What a measuring pass needs: the host, the pinned images and the network.
+struct Rig<'a> {
+    host: &'a Host,
+    images: &'a BTreeMap<String, String>,
+    keep_image: &'a str,
+    net: &'a str,
+    addr_host: &'a str,
+}
+
+/// Measures every usable target of `tiers` x `cores`, `trials` times each.
+fn measure_runs(
+    rig: &Rig<'_>,
+    problems: &mut Problems,
+    tiers: &[String],
+    cores: &[u32],
+    targets: &[String],
+    trials: usize,
+) -> Runs {
+    let mut runs: Runs = BTreeMap::new();
+    for tier in tiers {
+        let ops: usize = if tier == "tiered" {
+            env_or("KEEP_PERF_TIERED_OPS", 40_000)
+        } else {
+            env_or("KEEP_PERF_OPS", 200_000)
+        };
+        for &c in cores {
+            assert!(
+                rig.host.ncpu >= c + 2,
+                "{c}-core server needs >= {} CPUs for a disjoint load generator",
+                c + 2
+            );
+            let server_cpus = format!("0-{}", c - 1);
+            let load = Load {
+                net: rig.net,
+                cpus: format!("{c}-{}", rig.host.ncpu - 1),
+                image: rig.keep_image,
+                addr_host: rig.addr_host,
+                ops,
+                warmup: ops / 10,
+                concurrency: env_or("KEEP_PERF_CONCURRENCY", 50),
+            };
+            // Step A: the usable targets of this tier and core count.
+            let mut plan: Vec<(&String, &String, u16, Vec<String>, bool)> = Vec::new();
+            for target in targets {
+                let Some(image) = rig.images.get(target) else {
+                    continue;
+                };
+                let Some((port, args)) = server_args(target, tier, c) else {
+                    continue;
+                };
+                let gated = role_for(target) == "ratchet" || target == "keep";
+                plan.push((target, image, port, args, gated));
+            }
+            // Step B: interleave the trials, so every target sees the same
+            // runner speed within each round. A fresh server for each trial.
+            let mut reports: Vec<Vec<Value>> = vec![Vec::new(); plan.len()];
+            let mut dead = vec![false; plan.len()];
+            for (trial, i) in trial_order(plan.len(), trials) {
+                if dead[i] {
+                    continue;
+                }
+                let (target, image, port, args, gated) = &plan[i];
+                let server = match Server::start(rig.net, &server_cpus, image, args) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        problems.fail(target, format!("{target} {tier} {c}c: {e}"));
+                        dead[i] = true;
+                        reports[i].clear();
+                        continue;
+                    }
+                };
+                let label = format!("{}:{tier}:{c}c:{target}:{trial}", rig.host.class);
+                let result = load
+                    .run(target, tier, *port, &label)
+                    .and_then(|r| check_report(&r, target, tier, *gated).map(|()| r));
+                match result {
+                    Ok(r) => reports[i].push(r),
+                    Err(e) => {
+                        let logs = Server::logs();
+                        problems.fail(target, format!("{tier} {c}c: {e}\n{logs}"));
+                        dead[i] = true;
+                        reports[i].clear();
+                    }
+                }
+                drop(server);
+            }
+            // Step C: one summary line and one run set per usable target.
+            for (i, (target, ..)) in plan.iter().enumerate() {
+                if dead[i] || reports[i].is_empty() {
+                    continue;
+                }
+                let reports = std::mem::take(&mut reports[i]);
+                let summary: Vec<String> = PHASES
+                    .iter()
+                    .map(|p| {
+                        let ops = values(&reports, p, Metric::Ops).unwrap_or_default();
+                        format!("{p} {:.0}/s", median(&ops))
+                    })
+                    .collect();
+                println!("  {tier:<6} {c}c {target:<10} {}", summary.join("  "));
+                runs.insert((tier.clone(), c, (*target).clone()), reports);
+            }
+        }
+    }
+    runs
+}
+
+/// Prints the verdict table header and the given lines.
+fn print_table(lines: &[String]) {
+    println!(
+        "\n{:<34} {:>8} {:>8}  verdict",
+        "cell (higher = keep better)", "ratio", "min"
+    );
+    for line in lines {
+        println!("{line}");
+    }
+}
+
 #[test]
 #[ignore = "release-only: needs Docker, the keep-bench:gate image, and ~20 min"]
 fn competitive_perf_gate() {
@@ -1530,105 +1816,56 @@ fn competitive_perf_gate() {
         docker(&["network", "create", &net]).expect("create docker network");
     }
 
-    let mut runs: Runs = BTreeMap::new();
-    for tier in &tiers {
-        let ops: usize = if tier == "tiered" {
-            env_or("KEEP_PERF_TIERED_OPS", 40_000)
-        } else {
-            env_or("KEEP_PERF_OPS", 200_000)
-        };
-        for &c in &cores {
-            assert!(
-                host.ncpu >= c + 2,
-                "{c}-core server needs >= {} CPUs for a disjoint load generator",
-                c + 2
+    let rig = Rig {
+        host: &host,
+        images: &images,
+        keep_image: &keep_image,
+        net: &net,
+        addr_host,
+    };
+    let mut runs = measure_runs(&rig, &mut problems, &tiers, &cores, &targets, trials);
+
+    // One retry of the failed ratchet cells, with more trials, judged on the
+    // pooled trials. Never in record mode, never on errors (fail closed).
+    let mut measured = build_measured(&runs);
+    let mut outcome = evaluate(&baseline, &host.class, &measured);
+    let retry_trials: usize = env_or("KEEP_PERF_RETRY_TRIALS", DEFAULT_RETRY_TRIALS);
+    if record_mode.is_none()
+        && retry_trials > 0
+        && outcome.errors.is_empty()
+        && !outcome.failed.is_empty()
+    {
+        println!(
+            "\nfirst pass: {} cell(s) below threshold",
+            outcome.failed.len()
+        );
+        print_table(&outcome.lines);
+        for ((tier, c), peers) in retry_plan(&outcome.failed) {
+            let wanted: Vec<String> = targets
+                .iter()
+                .filter(|t| peers.contains(*t))
+                .cloned()
+                .collect();
+            println!("retry: {tier} {c}c {wanted:?}, {retry_trials} more trials");
+            let extra = measure_runs(
+                &rig,
+                &mut problems,
+                std::slice::from_ref(&tier),
+                &[c],
+                &wanted,
+                retry_trials,
             );
-            let server_cpus = format!("0-{}", c - 1);
-            let load = Load {
-                net: &net,
-                cpus: format!("{c}-{}", host.ncpu - 1),
-                image: &keep_image,
-                addr_host,
-                ops,
-                warmup: ops / 10,
-                concurrency: env_or("KEEP_PERF_CONCURRENCY", 50),
-            };
-            // Step A: the usable targets of this tier and core count.
-            let mut plan: Vec<(&String, &String, u16, Vec<String>, bool)> = Vec::new();
-            for target in &targets {
-                let Some(image) = images.get(target) else {
-                    continue;
-                };
-                let Some((port, args)) = server_args(target, tier, c) else {
-                    continue;
-                };
-                let gated = role_for(target) == "ratchet" || target == "keep";
-                plan.push((target, image, port, args, gated));
-            }
-            // Step B: interleave the trials, so every target sees the same
-            // runner speed within each round. A fresh server for each trial.
-            let mut reports: Vec<Vec<Value>> = vec![Vec::new(); plan.len()];
-            let mut dead = vec![false; plan.len()];
-            for (trial, i) in trial_order(plan.len(), trials) {
-                if dead[i] {
-                    continue;
-                }
-                let (target, image, port, args, gated) = &plan[i];
-                let server = match Server::start(&net, &server_cpus, image, args) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        problems.fail(target, format!("{target} {tier} {c}c: {e}"));
-                        dead[i] = true;
-                        reports[i].clear();
-                        continue;
-                    }
-                };
-                let label = format!("{}:{tier}:{c}c:{target}:{trial}", host.class);
-                let result = load
-                    .run(target, tier, *port, &label)
-                    .and_then(|r| check_report(&r, target, tier, *gated).map(|()| r));
-                match result {
-                    Ok(r) => reports[i].push(r),
-                    Err(e) => {
-                        let logs = Server::logs();
-                        problems.fail(target, format!("{tier} {c}c: {e}\n{logs}"));
-                        dead[i] = true;
-                        reports[i].clear();
-                    }
-                }
-                drop(server);
-            }
-            // Step C: one summary line and one run set per usable target.
-            for (i, (target, ..)) in plan.iter().enumerate() {
-                if dead[i] || reports[i].is_empty() {
-                    continue;
-                }
-                let reports = std::mem::take(&mut reports[i]);
-                let summary: Vec<String> = PHASES
-                    .iter()
-                    .map(|p| {
-                        let ops = values(&reports, p, Metric::Ops).unwrap_or_default();
-                        format!("{p} {:.0}/s", median(&ops))
-                    })
-                    .collect();
-                println!("  {tier:<6} {c}c {target:<10} {}", summary.join("  "));
-                runs.insert((tier.clone(), c, (*target).clone()), reports);
-            }
+            merge_runs(&mut runs, extra);
         }
+        measured = build_measured(&runs);
+        outcome = evaluate(&baseline, &host.class, &measured);
+        println!("\nafter retry: the median is taken over the first trials and the retry trials");
     }
     if net != "host" {
         let _ = docker(&["network", "rm", &net]);
     }
 
-    let measured = build_measured(&runs);
-    let outcome = evaluate(&baseline, &host.class, &measured);
-    println!(
-        "\n{:<34} {:>8} {:>8}  verdict",
-        "cell (higher = keep better)", "ratio", "min"
-    );
-    for line in &outcome.lines {
-        println!("{line}");
-    }
+    print_table(&outcome.lines);
     for u in &problems.unavailable {
         println!("UNAVAILABLE (report-only): {u}");
     }
