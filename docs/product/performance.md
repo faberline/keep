@@ -36,6 +36,8 @@ Absolute p50, absolute p99 and server resource use (CPU, memory) are not recorde
 
 A cell passes when its measured ratio is at least the larger of its `min_ratio` and the ratcheted baseline. A cell with `gate: ratchet` fails the nightly job on a regression; a cell with `gate: report` is only reported. A trial spread above `max_cv` is `UNSTABLE` and must be rerun. The ratchet maths is tested by `judge_uses_max_of_min_ratio_and_ratcheted_baseline` and `evaluate_fails_closed` in `crates/keep/tests/perf_gate_vs_kv.rs`. A ratchet is never lowered; `KEEP_PERF_RECORD=1` only raises a baseline.
 
+When a ratchet cell fails, the gate measures that cell again once: only keep and the failed peer, in the same (tier, core count) group, with `KEEP_PERF_RETRY_TRIALS` more trials (default 7; 0 turns the retry off). The verdict uses the median of the first trials and the retry trials together. The threshold and the baseline do not change. A regression that is real stays below the threshold; runner noise (keep#293: ratio 0.338 to 0.445 on the same code) does not fail the gate. Record mode (`KEEP_PERF_RECORD`) never retries.
+
 ## Baseline ratios
 
 Ratio is keep divided by the peer for `ops` cells, and the peer divided by keep for `p99` cells, so higher is better for keep.
