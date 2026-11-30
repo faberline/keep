@@ -140,6 +140,15 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out the aw GKE test scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: faberline/aw
+          ref: aa4cfbecd61463e95116cd6ef180e319d6ddbabc
+          path: .gke-test-aw
+          sparse-checkout: |
+            scripts/gke-test
+            infra/gke-test
       - name: Render gke-test overlay
         run: kubectl kustomize k8s/overlays/gke-test > /dev/null
       - run: shellcheck -x -S warning k8s/gke-test-job/verify.sh
@@ -150,6 +159,9 @@ jobs:
       - run: kubectl kustomize k8s/gke-test-job-raft > /dev/null
       - name: Render ha overlay
         run: kubectl kustomize k8s/overlays/ha > /dev/null
+      - run: shellcheck -x -S warning scripts/check-gke-manifests.sh scripts/tests/check-gke-manifests.test.sh
+      - name: Check the overlays against the shared cluster rules (no cluster)
+        run: scripts/tests/check-gke-manifests.test.sh .gke-test-aw
 
   test-quickstart-image:
     name: "test: quickstart on the image"
