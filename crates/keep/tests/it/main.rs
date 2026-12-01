@@ -20,6 +20,7 @@ mod peer_mtls;
 mod perf_gate_workflow;
 mod properties;
 mod quickstart_image;
+mod raft_candidate;
 mod raft_failover;
 mod raft_membership;
 mod raft_node;

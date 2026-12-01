@@ -24,7 +24,16 @@ key="rt-raft-${POD_NAME}"
 body="$(mktemp)"
 leader=""
 
+# pod_url <pod>: the base URL of one keep pod. In the cluster it is the
+# per-pod DNS name. With KEEP_LOCAL_PORTS ("p0,p1,p2", set only by
+# scripts/tests/verify-raft-local.sh) pod keep-N is 127.0.0.1:<port N>.
 pod_url() {
+  if [[ -n "${KEEP_LOCAL_PORTS:-}" ]]; then
+    local local_ports
+    IFS=, read -r -a local_ports <<<"$KEEP_LOCAL_PORTS"
+    echo "http://127.0.0.1:${local_ports[${1#keep-}]}"
+    return
+  fi
   echo "http://$1.keep-headless.$NAMESPACE.svc:7117"
 }
 

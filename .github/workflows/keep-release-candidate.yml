@@ -127,7 +127,7 @@ jobs:
           shared-key: keep-candidate-${{ matrix.target }}
       - name: Build exact release candidate binary
         shell: bash
-        run: cargo build --release --locked -p keep --bin keep --target ${{ matrix.target }}
+        run: cargo build --release --locked -p keep --bin keep --features raft --target ${{ matrix.target }}
       - name: Package archive and checksum sidecar
         shell: bash
         run: |
