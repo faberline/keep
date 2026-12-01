@@ -287,3 +287,40 @@ fn verdict_line_removed() {
         "gke-acceptance: the verdict line must be '[keep] PASS: readyz + round-trip + durability'"
     );
 }
+
+/// The workflow with an optional `build-client` job that calls `workflow_file`.
+fn with_client_job(workflow_file: &str) -> String {
+    mutate(
+        &workflow(),
+        "\n  acceptance:\n",
+        &format!("\n  build-client:\n    uses: {workflow_file}\n\n  acceptance:\n"),
+    )
+}
+
+#[test]
+fn client_job_is_allowed() {
+    let text = with_client_job("./.github/workflows/keep-test-client-image.yml");
+    check_gke_acceptance(&text).unwrap();
+}
+
+#[test]
+fn client_job_must_call_the_client_workflow() {
+    let text = with_client_job("./.github/workflows/other.yml");
+    assert_eq!(
+        refused(check_gke_acceptance(&text)),
+        "gke-acceptance: build-client must call keep-test-client-image.yml"
+    );
+}
+
+#[test]
+fn client_job_does_not_hide_a_renamed_build_job() {
+    let text = mutate(
+        &with_client_job("./.github/workflows/keep-test-client-image.yml"),
+        "  build-keep:",
+        "  build-x:",
+    );
+    assert_eq!(
+        refused(check_gke_acceptance(&text)),
+        "gke-acceptance: jobs must be ['acceptance', 'build-keep'], got ['acceptance', 'build-x']"
+    );
+}

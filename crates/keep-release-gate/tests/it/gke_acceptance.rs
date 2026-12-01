@@ -382,3 +382,55 @@ fn evidence_directory_must_be_a_real_directory() {
         assert_eq!(msg, format!("{P}evidence directory is invalid"));
     }
 }
+
+/// The fixture run with one more job record `job` in its job inventory.
+fn run_with_extra_job(job: Value) -> (CandidateSummary, Value) {
+    let s = summary();
+    let mut run = good_run(&s);
+    run["jobs"].as_array_mut().unwrap().push(job);
+    (s, run)
+}
+
+#[test]
+fn client_build_job_may_succeed() {
+    let (s, run) = run_with_extra_job(
+        json!({"name": "build-client / publish", "status": "completed", "conclusion": "success", "steps": []}),
+    );
+    let dir = evidence(&s);
+    assert!(validate_gke_acceptance("keep", &s, run.as_object().unwrap(), dir.path()).is_ok());
+}
+
+#[test]
+fn client_build_job_may_be_skipped() {
+    let (s, run) = run_with_extra_job(
+        json!({"name": "build-client", "status": "completed", "conclusion": "skipped", "steps": []}),
+    );
+    let dir = evidence(&s);
+    assert!(validate_gke_acceptance("keep", &s, run.as_object().unwrap(), dir.path()).is_ok());
+}
+
+#[test]
+fn other_build_job_still_refused_after_the_client_job() {
+    let msg = refused_run(|run: &mut Value| {
+        run["jobs"].as_array_mut().unwrap().push(
+            json!({"name": "build-keep / publish", "status": "completed", "conclusion": "success", "steps": []}),
+        );
+    });
+    assert_eq!(
+        msg,
+        format!("{P}a build job ran; the candidate image must be the only image in play")
+    );
+}
+
+#[test]
+fn client_build_job_that_failed_is_refused() {
+    let msg = refused_run(|run: &mut Value| {
+        run["jobs"].as_array_mut().unwrap().push(
+            json!({"name": "build-client / publish", "status": "completed", "conclusion": "failure", "steps": []}),
+        );
+    });
+    assert_eq!(
+        msg,
+        format!("{P}a build job ran; the candidate image must be the only image in play")
+    );
+}

@@ -31,6 +31,13 @@ pub struct GkeAcceptance {
     pub evidence: BTreeMap<String, String>,
 }
 
+/// Whether `job` is a successful `build-client` job. A called workflow shows as `<caller> / <job>`.
+fn is_client_build(job: &Value) -> bool {
+    let name = job.get("name").and_then(Value::as_str).unwrap_or("");
+    let is_client = name == "build-client" || name.starts_with("build-client / ");
+    is_client && job["conclusion"].as_str() == Some("success")
+}
+
 /// A JSON integer greater than zero, or `None`.
 fn positive_int(value: &Value) -> Option<u64> {
     if is_int(value) {
@@ -124,7 +131,8 @@ pub fn validate_gke_acceptance(
     }
     for (index, other) in jobs.iter().enumerate() {
         if index != job_index
-            && (other.as_object().is_none() || other["conclusion"].as_str() != Some("skipped"))
+            && (other.as_object().is_none()
+                || (other["conclusion"].as_str() != Some("skipped") && !is_client_build(other)))
         {
             return refuse("a build job ran; the candidate image must be the only image in play");
         }

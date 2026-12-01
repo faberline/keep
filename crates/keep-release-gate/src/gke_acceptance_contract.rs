@@ -16,6 +16,9 @@ pub const GKE_HARNESS_APPS: [&str; 1] = ["keep"];
 
 const LABEL: &str = "gke-acceptance";
 const PREPARE_EVIDENCE_STEP: &str = "Prepare evidence directory";
+/// The optional job that builds the test client image. It is not a candidate image.
+pub const CLIENT_JOB: &str = "build-client";
+const CLIENT_WORKFLOW: &str = "./.github/workflows/keep-test-client-image.yml";
 
 static RUN_NAME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)^run-name: .*inputs\.image != ''.*image=\{0\}").expect("valid regex")
@@ -64,12 +67,18 @@ pub fn check_gke_acceptance(text: &str) -> Result<()> {
         .map(|app| format!("build-{app}"))
         .chain(std::iter::once("acceptance".to_string()))
         .collect();
-    let jobs = job_ids(text)?;
+    let mut jobs = job_ids(text)?;
+    let has_client = jobs.remove(CLIENT_JOB);
     if jobs != expected_jobs {
         return fail(format!(
             "{LABEL}: jobs must be {}, got {}",
             py_list(&expected_jobs),
             py_list(&jobs)
+        ));
+    }
+    if has_client && !job_block(text, CLIENT_JOB)?.contains(&format!("uses: {CLIENT_WORKFLOW}")) {
+        return fail(format!(
+            "{LABEL}: {CLIENT_JOB} must call keep-test-client-image.yml"
         ));
     }
     for app in GKE_HARNESS_APPS {
