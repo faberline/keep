@@ -238,7 +238,7 @@ fn candidate_workflow_shape() {
     assert!(script.contains("cargo test --locked -p keep"));
     assert!(script.contains("-p keep-release-gate -- verify-release-contract --app keep"));
     assert!(all_run_scripts(&text).iter().any(|s| s.contains(
-        "cargo build --release --locked -p keep --bin keep --target ${{ matrix.target }}"
+        "cargo build --release --locked -p keep --bin keep --features raft --target ${{ matrix.target }}"
     )));
     assert!(assert_actions_pinned("candidate", &text).is_ok());
 }
