@@ -41,15 +41,6 @@ jobs:
       contents: read
       packages: write
 
-  build-client:
-    if: contains(inputs.apps, 'keep')
-    uses: ./.github/workflows/keep-test-client-image.yml
-    with:
-      ref: ${{ inputs.ref }}
-    permissions:
-      contents: read
-      packages: write
-
   acceptance:
     name: deploy + verify on GKE
     needs: [build-keep, build-client]
@@ -172,3 +163,12 @@ jobs:
       - name: Park node pool (belt and suspenders)
         if: always()
         run: .gke-test-aw/scripts/gke-test/park.sh
+
+  build-client:
+    if: contains(inputs.apps, 'keep')
+    uses: ./.github/workflows/keep-test-client-image.yml
+    with:
+      ref: ${{ inputs.ref }}
+    permissions:
+      contents: read
+      packages: write
