@@ -43,8 +43,8 @@ jobs:
 
   acceptance:
     name: deploy + verify on GKE
-    needs: [build-keep]
-    if: ${{ !cancelled() && (needs.build-keep.result == 'success' || needs.build-keep.result == 'skipped') }}
+    needs: [build-keep, build-client]
+    if: ${{ !cancelled() && (needs.build-keep.result == 'success' || needs.build-keep.result == 'skipped') && needs.build-client.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -61,6 +61,8 @@ jobs:
       TTL_MINUTES: '90'
       QUEUE_MINUTES: '120'
       GHCR_USER: ${{ github.actor }}
+      TEST_IMAGE: ${{ needs.build-client.outputs.image }}
+      TEST_IMAGE_NAME: keep-test-client
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -161,3 +163,12 @@ jobs:
       - name: Park node pool (belt and suspenders)
         if: always()
         run: .gke-test-aw/scripts/gke-test/park.sh
+
+  build-client:
+    if: contains(inputs.apps, 'keep')
+    uses: ./.github/workflows/keep-test-client-image.yml
+    with:
+      ref: ${{ inputs.ref }}
+    permissions:
+      contents: read
+      packages: write
