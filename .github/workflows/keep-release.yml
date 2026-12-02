@@ -44,7 +44,7 @@ jobs:
       contents: write
       packages: write
       pull-requests: read
-    uses: faberline/aw/.github/workflows/service-release.yml@aa4cfbecd61463e95116cd6ef180e319d6ddbabc # aw 0.7.81
+    uses: faberline/aw/.github/workflows/service-release.yml@05b83b1f7fe58ee57fb4390f71c3900aa12fdbff # aw 0.7.84
     with:
       app: keep
       version: ${{ inputs.version }}
