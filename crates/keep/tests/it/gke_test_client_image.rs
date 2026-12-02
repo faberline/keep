@@ -55,7 +55,7 @@ fn acceptance_sets_the_client_image() {
         "TEST_IMAGE_NAME: keep-test-client",
         "keep-test-client-image.yml",
         "needs: [build-keep, build-client]",
-        "aa4cfbecd61463e95116cd6ef180e319d6ddbabc",
+        "05b83b1f7fe58ee57fb4390f71c3900aa12fdbff",
     ] {
         assert!(
             workflow.contains(needle),

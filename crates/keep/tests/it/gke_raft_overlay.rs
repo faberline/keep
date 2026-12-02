@@ -111,8 +111,8 @@ fn ci_renders_raft_overlay() {
 fn acceptance_workflow_pins_current_aw_ref() {
     let workflow = read(".github/workflows/gke-acceptance.yml");
     assert!(
-        workflow.contains("aa4cfbecd61463e95116cd6ef180e319d6ddbabc"),
-        "gke-acceptance.yml does not pin the current aw revision aa4cfbe"
+        workflow.contains("05b83b1f7fe58ee57fb4390f71c3900aa12fdbff"),
+        "gke-acceptance.yml does not pin the current aw revision 05b83b1"
     );
     assert!(
         !workflow.contains("9a304b5900c7fc06f0941476794f215a93508f92"),
@@ -122,7 +122,7 @@ fn acceptance_workflow_pins_current_aw_ref() {
 
 #[test]
 fn all_workflows_pin_one_aw_commit() {
-    const NEW: &str = "aa4cfbecd61463e95116cd6ef180e319d6ddbabc";
+    const NEW: &str = "05b83b1f7fe58ee57fb4390f71c3900aa12fdbff";
     const OLD1: &str = "4418dec403edb539db4385418c78e2ed607b5843";
     const OLD2: &str = "df50599e6e52e6459d3b40450a02b4333cd5f50c";
     for path in [

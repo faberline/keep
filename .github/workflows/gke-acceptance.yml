@@ -89,7 +89,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: faberline/aw
-          ref: aa4cfbecd61463e95116cd6ef180e319d6ddbabc
+          ref: 05b83b1f7fe58ee57fb4390f71c3900aa12fdbff
           path: .gke-test-aw
           sparse-checkout: |
             scripts/gke-test
