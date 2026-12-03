@@ -21,8 +21,9 @@ run. The `keep-release` workflow takes the receipt and its sidecar as inputs.
 ## Make the receipt
 
 Run these commands in a keep checkout at the candidate commit. Install `aw`
-0.7.81 or newer, and sign in to `gh`. Replace each `<...>` with the value of
-the run. `<candidate_run_id>` and `<candidate_run_attempt>` name the candidate
+0.7.87 or newer, and sign in to `gh`. An older `aw release-receipt` refuses
+every keep acceptance run, because the `build-client` job always runs
+(aw#811). Replace each `<...>` with the value of the run. `<candidate_run_id>` and `<candidate_run_attempt>` name the candidate
 run. `<acceptance_run_id>` and `<acceptance_run_attempt>` name the paid
 `gke-acceptance` run.
 
@@ -62,6 +63,17 @@ the receipt line, `[keep] PASS: readyz + round-trip + durability`, to
 exactly one line, so the receipt line is the one it reads. The raft script
 proves the three words of that line: readyz on every pod, a value read back
 by every pod, and durability across a leader delete.
+
+## Tag the release
+
+The clone that runs `scripts/release/promote.sh` must have push credentials
+for `faberline/keep`, for example an SSH remote. The script pushes the
+annotated tag with `git push origin refs/tags/<tag>`. A fresh HTTPS clone
+with no git credentials fails at that tag push.
+
+When the push fails, nothing reached GitHub. A rerun with the same identity
+(the same version and the same commit) is safe: change the remote to one
+that has credentials, then run `promote.sh` again.
 
 ## Refusals
 
