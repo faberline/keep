@@ -33,20 +33,20 @@ keep-shared-kernel = { path = "crates/keep-shared-kernel", version = "0.8.0" }
 keep-storage = { path = "crates/keep-storage", version = "0.8.0" }
 
 # Shared faberline/core crates
-build-stamp = { git = "https://github.com/faberline/core", tag = "v0.6.1" }
-claim-token = { git = "https://github.com/faberline/core", tag = "v0.6.1" }
-cli-std = { git = "https://github.com/faberline/core", tag = "v0.6.1", default-features = false }
-metrics-prometheus = { git = "https://github.com/faberline/core", tag = "v0.6.1" }
-openapi-codegen = { git = "https://github.com/faberline/core", tag = "v0.6.1", version = "0.5" }
-peer-tls = { git = "https://github.com/faberline/core", tag = "v0.6.1" }
-raft-runtime = { git = "https://github.com/faberline/core", tag = "v0.6.1" }
-server-lifecycle = { git = "https://github.com/faberline/core", tag = "v0.6.1" }
-service-auth = { git = "https://github.com/faberline/core", tag = "v0.6.1" }
-service-backup = { git = "https://github.com/faberline/core", tag = "v0.6.1" }
-service-http = { git = "https://github.com/faberline/core", tag = "v0.6.1" }
-service-k8s = { git = "https://github.com/faberline/core", tag = "v0.6.1" }
-storage-durable = { git = "https://github.com/faberline/core", tag = "v0.6.1" }
-transport-h2c = { git = "https://github.com/faberline/core", tag = "v0.6.1" }
+build-stamp = { git = "https://github.com/faberline/core", tag = "v0.6.2" }
+claim-token = { git = "https://github.com/faberline/core", tag = "v0.6.2" }
+cli-std = { git = "https://github.com/faberline/core", tag = "v0.6.2", default-features = false }
+metrics-prometheus = { git = "https://github.com/faberline/core", tag = "v0.6.2" }
+openapi-codegen = { git = "https://github.com/faberline/core", tag = "v0.6.2", version = "0.5" }
+peer-tls = { git = "https://github.com/faberline/core", tag = "v0.6.2" }
+raft-runtime = { git = "https://github.com/faberline/core", tag = "v0.6.2" }
+server-lifecycle = { git = "https://github.com/faberline/core", tag = "v0.6.2" }
+service-auth = { git = "https://github.com/faberline/core", tag = "v0.6.2" }
+service-backup = { git = "https://github.com/faberline/core", tag = "v0.6.2" }
+service-http = { git = "https://github.com/faberline/core", tag = "v0.6.2" }
+service-k8s = { git = "https://github.com/faberline/core", tag = "v0.6.2" }
+storage-durable = { git = "https://github.com/faberline/core", tag = "v0.6.2" }
+transport-h2c = { git = "https://github.com/faberline/core", tag = "v0.6.2" }
 
 # Async runtime & core utilities
 anyhow = "1.0"
