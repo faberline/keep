@@ -52,7 +52,7 @@ jobs:
         with:
           tool: cargo-llvm-cov@0.9.1
       - run: cargo llvm-cov --workspace --locked --json --summary-only --output-path target/coverage.json
-      - uses: faberline/aw/.github/actions/coverage@05b83b1f7fe58ee57fb4390f71c3900aa12fdbff # S8
+      - uses: faberline/aw/.github/actions/coverage@97fafc5129c631f7fed1cbb238901493e869e3b7 # S8
         with:
           summary: target/coverage.json
       - run: cargo test --locked --workspace --doc
