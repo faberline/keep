@@ -1615,6 +1615,37 @@ fn vat_toml_runs_the_ignored_gate() {
 }
 
 #[test]
+fn perf_workflow_retries_once_on_a_fresh_runner() {
+    let text = std::fs::read_to_string(format!("{REPO_ROOT}/.github/workflows/keep-perf-gate.yml"))
+        .expect("read keep-perf-gate.yml");
+    assert!(
+        text.contains(r#"name: "perf: competitor gate""#),
+        "first job name must stay"
+    );
+    assert!(text.contains("perf-gate-retry:"), "retry job missing");
+    assert!(
+        text.contains("needs: perf-gate"),
+        "retry job must wait for the first measurement"
+    );
+    assert!(
+        text.contains("needs.perf-gate.outputs.gate == 'failure'"),
+        "retry must run only when the first measurement fails"
+    );
+    assert!(text.contains("id: gate"), "first gate step needs an id");
+    assert_eq!(
+        text.matches("--test perf_gate_vs_kv competitive_perf_gate")
+            .count(),
+        2,
+        "both jobs must run the same gate, not a weaker test"
+    );
+    assert!(!text.contains("0.373"), "threshold must not change here");
+    assert!(
+        !text.contains("KEEP_PERF_THRESHOLD"),
+        "threshold override must not appear"
+    );
+}
+
+#[test]
 fn dockerfile_bench_documents_the_gate_image() {
     let df = std::fs::read_to_string(format!("{REPO_ROOT}/Dockerfile.bench"))
         .expect("read Dockerfile.bench");
