@@ -15,6 +15,7 @@ mod gke_test_client_image;
 mod ha_overlay;
 mod http_api;
 mod https_api;
+mod ignored_tests;
 mod operator;
 mod peer_mtls;
 mod perf_gate_workflow;
