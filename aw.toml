@@ -71,6 +71,16 @@ category = "efficiency"
 line = 81.88   # measured by the PR CI run (test-coverage job, cargo llvm-cov over the workspace tests)
 target = 100
 
+[[standards.release.exception]]
+check = "release.own-copy"
+path = "scripts/release/"
+reason = "aw does not supply the shared release scripts yet (release-tooling.md says not started). Delete the copies when it does. Tracked by faberline/aw#284."
+
+[[standards.release.exception]]
+check = "release.own-copy"
+path = "scripts/release/apps.sh"
+reason = "The shell scripts still source apps.sh. The [release] table of aw.toml is read only by aw release-contract and aw release-receipt. Move the facts when aw supplies the scripts that read the table. Tracked by faberline/aw#284."
+
 [release.apps.keep]
 targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
 compatibility_line = "- Compatibility: no HTTP, CLI, wire format, on-disk format, or Kubernetes manifest shape changed in this release."

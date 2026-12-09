@@ -643,6 +643,86 @@ fn release_gaps_present_row_needs_real_needle() {
     ));
 }
 
+/// The `[[standards.release.exception]]` tables of an `aw.toml` text, as
+/// (check, path, reason). A missing key gives an empty string.
+fn release_exceptions(toml: &str) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    for chunk in toml.split("[[standards.release.exception]]").skip(1) {
+        let mut check = String::new();
+        let mut path = String::new();
+        let mut reason = String::new();
+        for line in chunk.lines().skip(1) {
+            let line = line.trim();
+            if line.starts_with('[') {
+                break;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let value = value.trim().trim_matches('"').to_string();
+            match key.trim() {
+                "check" => check = value,
+                "path" => path = value,
+                "reason" => reason = value,
+                _ => {}
+            }
+        }
+        out.push((check, path, reason));
+    }
+    out
+}
+
+#[test]
+fn release_gaps_are_recorded_as_exceptions() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let rows = release_exceptions(&doc("aw.toml"));
+    assert_eq!(rows.len(), 2, "aw.toml must record both release gaps");
+    let mut paths = Vec::new();
+    for (check, path, reason) in &rows {
+        assert_eq!(check, "release.own-copy");
+        assert!(
+            reason.contains("faberline/aw#284"),
+            "`{path}`: the reason lacks the tracking issue"
+        );
+        assert!(root.join(path).exists(), "`{path}` does not exist");
+        paths.push(path.clone());
+    }
+    paths.sort();
+    assert_eq!(
+        paths,
+        vec![
+            "scripts/release/".to_string(),
+            "scripts/release/apps.sh".to_string()
+        ]
+    );
+}
+
+#[test]
+fn release_gaps_doc_says_the_exceptions() {
+    let md = doc("docs/product/release-gaps.md");
+    let missing = section(&md, "Missing gates").expect("release-gaps.md lacks `## Missing gates`");
+    assert_eq!(missing.matches("recorded as an exception").count(), 2);
+    assert!(missing.contains("faberline/aw#284"));
+    assert!(missing.contains("[[standards.release.exception]]"));
+}
+
+#[test]
+fn release_exceptions_rejects_incomplete_tables() {
+    let toml = "[[standards.release.exception]]\ncheck = \"release.own-copy\"\npath = \"scripts/release/\"\n\n[[standards.release.exception]]\ncheck = \"x\"\nreason = \"r\"\n";
+    assert_eq!(
+        release_exceptions(toml),
+        vec![
+            (
+                "release.own-copy".to_string(),
+                "scripts/release/".to_string(),
+                String::new()
+            ),
+            ("x".to_string(), String::new(), "r".to_string()),
+        ]
+    );
+    assert!(release_exceptions("[project]\nname = \"keep\"\n").is_empty());
+}
+
 /// The `docs/` paths quoted in the `docs_required` list of `ddd.toml`.
 fn docs_required_paths(ddd: &str) -> Vec<String> {
     let start = ddd

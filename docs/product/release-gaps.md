@@ -40,7 +40,7 @@ here: they wait for the owner and no issue tracks them yet.
 
 ## Missing gates
 
-- release.own-copy: no copy of the shared release scripts: delete the copies in `scripts/release/` once aw supplies them (aw says "not started"). Until then, record `[[standards.release.exception]]` in `aw.toml`.
-- [release] table in aw.toml replaces apps.sh: move the app facts from `scripts/release/apps.sh` to a `[release]` table in `aw.toml` when aw's scripts read it.
+- release.own-copy: no copy of the shared release scripts: recorded as an exception, `[[standards.release.exception]]` in `aw.toml` with the path `scripts/release/`. aw does not supply the shared scripts yet (aw says "not started"). Delete the copies when it does. Tracked by faberline/aw#284.
+- [release] table in aw.toml replaces apps.sh: recorded as an exception, `[[standards.release.exception]]` in `aw.toml` with the path `scripts/release/apps.sh`. `aw.toml` has `[release.apps.keep]`, which `aw release-contract` reads, but the shell scripts still source `apps.sh`. Move the facts when aw supplies the scripts that read the table. Tracked by faberline/aw#284.
 
 `aw release check` is not built yet, so this page is the manual check.
