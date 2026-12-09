@@ -10,10 +10,17 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 const BASELINE_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/perf-baseline.json");
 const BASELINE_SCHEMA: &str = "keep.perf_baseline/1";
 const REPORT_SCHEMA: &str = "keep.bench_compare/1";
+/// Schema of the absolute report that the nightly workflow publishes.
+const PUBLISHED_SCHEMA: &str = "keep.perf_report/1";
+const REPORT_PATH_DEFAULT: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/perf-report.json");
 const TIERS: [&str; 2] = ["ram", "tiered"];
 const CORES: [u32; 2] = [1, 4];
 const PHASES: [&str; 3] = ["SET", "GET", "CAS"];
@@ -435,7 +442,7 @@ fn check_report(report: &Value, target: &str, tier: &str, gated: bool) -> Result
             .as_array()
             .and_then(|ps| ps.iter().find(|p| p["phase"] == phase))
             .ok_or_else(|| format!("{target}: report has no {phase} phase"))?;
-        for k in ["ops_per_sec", "p99_us"] {
+        for k in ["ops_per_sec", "p50_us", "p99_us"] {
             if !p[k].as_f64().is_some_and(|v| v.is_finite() && v >= 0.0) {
                 return Err(format!("{target}: {phase}.{k} missing"));
             }
@@ -632,6 +639,161 @@ fn validate_baseline(baseline: &Value) -> Vec<String> {
     problems
 }
 
+/// Parses a docker size such as `12.5MiB` or `3kB` into bytes.
+fn parse_size(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let split = text.find(|c: char| !(c.is_ascii_digit() || c == '.'))?;
+    let (number, unit) = text.split_at(split);
+    let number: f64 = number.parse().ok()?;
+    let factor = match unit.trim() {
+        "B" => 1.0,
+        "kB" | "KB" => 1e3,
+        "KiB" => 1024.0,
+        "MB" => 1e6,
+        "MiB" => 1024.0 * 1024.0,
+        "GB" => 1e9,
+        "GiB" => 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((number * factor).round() as u64)
+}
+
+/// Parses `docker stats --format "{{.CPUPerc}}|{{.MemUsage}}"`, such as
+/// `87.45%|12.5MiB / 7.7GiB`, into (CPU percent, memory bytes).
+fn parse_stats_line(line: &str) -> Option<(f64, u64)> {
+    let (cpu, mem) = line.split_once('|')?;
+    let cpu: f64 = cpu.trim().strip_suffix('%')?.parse().ok()?;
+    let used = mem.split(" / ").next()?;
+    Some((cpu, parse_size(used)?))
+}
+
+/// The value of one phase field of a bench report.
+fn phase_field(report: &Value, phase: &str, field: &str) -> Option<f64> {
+    let p = report["phases"]
+        .as_array()?
+        .iter()
+        .find(|p| p["phase"] == phase)?;
+    p[field].as_f64()
+}
+
+/// The median of the trials that have the value; JSON null when none has it.
+fn median_of(reports: &[Value], pick: impl Fn(&Value) -> Option<f64>) -> Value {
+    let xs: Vec<f64> = reports.iter().filter_map(&pick).collect();
+    if xs.is_empty() {
+        Value::Null
+    } else {
+        json!(median(&xs))
+    }
+}
+
+/// One row per (tier, cores, target, phase), each number the median over the trials.
+fn published_rows(runs: &Runs) -> Vec<Value> {
+    let mut rows = Vec::new();
+    for ((tier, cores, target), reports) in runs {
+        for phase in PHASES {
+            rows.push(json!({
+                "tier": tier,
+                "cores": cores,
+                "target": target,
+                "phase": phase,
+                "ops_per_sec": median_of(reports, |r| phase_field(r, phase, "ops_per_sec")),
+                "p50_us": median_of(reports, |r| phase_field(r, phase, "p50_us")),
+                "p99_us": median_of(reports, |r| phase_field(r, phase, "p99_us")),
+                "cpu_percent": median_of(reports, |r| r["resources"]["cpu_percent"].as_f64()),
+                "mem_bytes": median_of(reports, |r| r["resources"]["mem_bytes"].as_f64()),
+            }));
+        }
+    }
+    rows
+}
+
+fn published_report(runs: &Runs, host_class: &str) -> Value {
+    json!({
+        "schema": PUBLISHED_SCHEMA,
+        "host_class": host_class,
+        "rows": published_rows(runs),
+    })
+}
+
+/// (target, message) for each row field that is not a finite number >= 0, and for a bad shape.
+fn published_problems(report: &Value) -> Vec<(String, String)> {
+    let mut problems = Vec::new();
+    if report["schema"] != PUBLISHED_SCHEMA {
+        problems.push((
+            "keep".to_string(),
+            format!("unexpected report schema {}", report["schema"]),
+        ));
+    }
+    let Some(rows) = report["rows"].as_array() else {
+        problems.push(("keep".to_string(), "report has no rows array".to_string()));
+        return problems;
+    };
+    if rows.is_empty() {
+        problems.push(("keep".to_string(), "report has no rows".to_string()));
+    }
+    for row in rows {
+        let target = row["target"].as_str().unwrap_or("?").to_string();
+        for field in [
+            "ops_per_sec",
+            "p50_us",
+            "p99_us",
+            "cpu_percent",
+            "mem_bytes",
+        ] {
+            if !row[field]
+                .as_f64()
+                .is_some_and(|v| v.is_finite() && v >= 0.0)
+            {
+                let cell = format!(
+                    "{}/{}c/{}/{}",
+                    row["tier"].as_str().unwrap_or("?"),
+                    row["cores"],
+                    target,
+                    row["phase"].as_str().unwrap_or("?"),
+                );
+                problems.push((target.clone(), format!("{cell}: {field} missing")));
+            }
+        }
+    }
+    problems
+}
+
+/// A markdown table of the published rows, for the job summary.
+fn published_markdown(report: &Value) -> String {
+    let mut out = format!(
+        "Host class: {}\n\n",
+        report["host_class"].as_str().unwrap_or("?")
+    );
+    out.push_str(
+        "| Tier | Cores | Target | Phase | ops/s | p50 us | p99 us | CPU % | Memory MiB |\n",
+    );
+    out.push_str("|---|---|---|---|---|---|---|---|---|\n");
+    let rows = report["rows"].as_array().cloned().unwrap_or_default();
+    for row in &rows {
+        let num = |field: &str, digits: usize| match row[field].as_f64() {
+            Some(v) => format!("{v:.digits$}"),
+            None => "n/a".to_string(),
+        };
+        let mem = match row["mem_bytes"].as_f64() {
+            Some(v) => format!("{:.1}", v / 1048576.0),
+            None => "n/a".to_string(),
+        };
+        out.push_str(&format!(
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+            row["tier"].as_str().unwrap_or("?"),
+            row["cores"],
+            row["target"].as_str().unwrap_or("?"),
+            row["phase"].as_str().unwrap_or("?"),
+            num("ops_per_sec", 0),
+            num("p50_us", 0),
+            num("p99_us", 0),
+            num("cpu_percent", 1),
+            mem,
+        ));
+    }
+    out
+}
+
 // Unit tests (synthetic data)
 // ===========================================================================
 
@@ -758,6 +920,163 @@ fn median_and_cv() {
 }
 
 #[test]
+fn parse_size_reads_docker_units() {
+    assert_eq!(parse_size("12.5MiB"), Some(13107200));
+    assert_eq!(parse_size("3kB"), Some(3000));
+    assert_eq!(parse_size("1KiB"), Some(1024));
+    assert_eq!(parse_size("800B"), Some(800));
+    assert_eq!(parse_size("1GiB"), Some(1073741824));
+    assert_eq!(parse_size("7parsecs"), None);
+    assert_eq!(parse_size(""), None);
+}
+
+#[test]
+fn parse_stats_line_reads_cpu_and_memory() {
+    assert_eq!(
+        parse_stats_line("87.45%|12.5MiB / 7.7GiB"),
+        Some((87.45, 13107200))
+    );
+    assert_eq!(parse_stats_line("garbage"), None);
+    assert_eq!(parse_stats_line("--|--"), None);
+}
+
+#[test]
+fn published_rows_take_the_median_of_the_trials() {
+    let keep: Vec<Value> = [100.0, 90.0, 110.0]
+        .iter()
+        .map(|&o| report("keep", "ram", true, 0, o, 100))
+        .collect();
+    let redis: Vec<Value> = [100.0, 90.0, 110.0]
+        .iter()
+        .map(|&o| report("redis", "ram", true, 0, o, 100))
+        .collect();
+    let runs: Runs = BTreeMap::from([
+        (("ram".to_string(), 1, "keep".to_string()), keep),
+        (("ram".to_string(), 1, "redis".to_string()), redis),
+    ]);
+    let published = published_report(&runs, "test-class");
+    let rows = published["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2 * 3, "2 targets x 3 phases");
+    let row = rows
+        .iter()
+        .find(|r| r["target"] == "keep" && r["phase"] == "SET")
+        .expect("keep SET row");
+    assert_eq!(row["ops_per_sec"], 100.0);
+    assert_eq!(row["p50_us"], 50.0);
+    assert_eq!(row["cpu_percent"], 50.0);
+    assert_eq!(row["mem_bytes"], 1048576.0);
+}
+
+#[test]
+fn a_report_without_a_field_is_a_problem() {
+    let runs = ram_1c_runs(
+        ram_trials("keep", 100.0, 3),
+        ram_trials("dragonfly", 50.0, 3),
+    );
+    let good = published_report(&runs, "test-class");
+    assert!(
+        published_problems(&good).is_empty(),
+        "{:?}",
+        published_problems(&good)
+    );
+    for field in ["p50_us", "cpu_percent", "mem_bytes"] {
+        let mut bad = good.clone();
+        bad["rows"][0][field] = Value::Null;
+        let problems = published_problems(&bad);
+        assert_eq!(problems.len(), 1, "{field}: {problems:?}");
+        assert!(problems[0].1.contains(field), "{field}: {problems:?}");
+    }
+    let mut bad = good.clone();
+    bad["schema"] = json!("other/1");
+    let problems = published_problems(&bad);
+    assert!(problems.iter().any(|(t, _)| t == "keep"), "{problems:?}");
+}
+
+#[test]
+fn published_markdown_lists_every_row() {
+    let runs = ram_1c_runs(
+        ram_trials("keep", 100.0, 3),
+        ram_trials("dragonfly", 50.0, 3),
+    );
+    let published = published_report(&runs, "test-class");
+    let md = published_markdown(&published);
+    assert!(md.contains(
+        "| Tier | Cores | Target | Phase | ops/s | p50 us | p99 us | CPU % | Memory MiB |"
+    ));
+    let rows = published["rows"].as_array().unwrap().len();
+    let data = md.lines().filter(|l| l.starts_with("| ram |")).count();
+    assert_eq!(data, rows);
+
+    let mut gap = published.clone();
+    gap["rows"][0]["cpu_percent"] = Value::Null;
+    assert!(published_markdown(&gap).contains("| n/a |"));
+}
+
+#[test]
+fn a_trial_without_resources_gives_null() {
+    let mut trials = ram_trials("keep", 100.0, 2);
+    for t in &mut trials {
+        t.as_object_mut().unwrap().remove("resources");
+    }
+    let runs = ram_1c_runs(trials, ram_trials("dragonfly", 50.0, 2));
+    let published = published_report(&runs, "test-class");
+    let row = published["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["target"] == "keep" && r["phase"] == "SET")
+        .expect("keep SET row");
+    assert!(row["cpu_percent"].is_null());
+    assert!(row["mem_bytes"].is_null());
+    assert_eq!(row["ops_per_sec"], 100.0);
+    let problems = published_problems(&published);
+    assert!(problems
+        .iter()
+        .any(|(t, m)| t == "keep" && m.contains("cpu_percent")));
+}
+
+#[test]
+fn a_report_without_rows_is_a_problem() {
+    let runs = ram_1c_runs(
+        ram_trials("keep", 100.0, 3),
+        ram_trials("dragonfly", 50.0, 3),
+    );
+    let mut empty = published_report(&runs, "test-class");
+    empty["rows"] = json!([]);
+    assert!(published_problems(&empty).iter().any(|(t, _)| t == "keep"));
+    let mut missing = published_report(&runs, "test-class");
+    missing["rows"] = Value::Null;
+    assert!(published_problems(&missing)
+        .iter()
+        .any(|(t, _)| t == "keep"));
+}
+
+#[test]
+fn sampler_takes_mean_cpu_and_max_memory() {
+    let sampler = Sampler {
+        stop: Arc::new(AtomicBool::new(false)),
+        handle: std::thread::spawn(|| vec![(40.0, 1000), (60.0, 3000)]),
+    };
+    let res = sampler.finish().expect("two samples");
+    assert_eq!(res["cpu_percent"], 50.0);
+    assert_eq!(res["mem_bytes"], 3000);
+    assert_eq!(res["samples"], 2);
+    let none = Sampler {
+        stop: Arc::new(AtomicBool::new(false)),
+        handle: std::thread::spawn(Vec::new),
+    };
+    assert!(none.finish().is_none());
+}
+
+#[test]
+fn check_report_requires_p50() {
+    let mut r = report("keep", "ram", true, 0, 100.0, 100);
+    assert!(check_report(&r, "keep", "ram", true).is_ok());
+    r["phases"][0].as_object_mut().unwrap().remove("p50_us");
+    assert!(check_report(&r, "keep", "ram", true).is_err());
+}
+
+#[test]
 fn role_for_ratchets_only_the_hard_peers() {
     assert_eq!(role_for("redis"), "ratchet");
     assert_eq!(role_for("dragonfly"), "ratchet");
@@ -880,8 +1199,9 @@ fn report(backend: &str, tier: &str, verified: bool, errors: u64, ops: f64, p99:
         "mode": { "tier": tier, "verified": verified, "detail": "synthetic" },
         "errors": errors,
         "phases": PHASES.iter().map(|p| json!({
-            "phase": p, "ops_per_sec": ops, "p99_us": p99
+            "phase": p, "ops_per_sec": ops, "p50_us": p99 / 2, "p99_us": p99
         })).collect::<Vec<_>>(),
+        "resources": { "cpu_percent": 50.0, "mem_bytes": 1048576 },
     })
 }
 
@@ -1292,6 +1612,56 @@ fn docker<S: AsRef<str>>(args: &[S]) -> Result<String, String> {
     }
 }
 
+/// Samples the server container with `docker stats` on a thread while a load runs.
+struct Sampler {
+    stop: Arc<AtomicBool>,
+    handle: std::thread::JoinHandle<Vec<(f64, u64)>>,
+}
+
+impl Sampler {
+    fn start() -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let mut samples = Vec::new();
+            loop {
+                let stats = docker(&[
+                    "stats",
+                    "--no-stream",
+                    "--format",
+                    "{{.CPUPerc}}|{{.MemUsage}}",
+                    SERVER_NAME,
+                ]);
+                if let Some(s) = stats.ok().and_then(|out| parse_stats_line(&out)) {
+                    samples.push(s);
+                }
+                if flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            samples
+        });
+        Sampler { stop, handle }
+    }
+
+    /// Stops the sampler. The mean CPU and the maximum memory of its samples.
+    fn finish(self) -> Option<Value> {
+        self.stop.store(true, Ordering::Relaxed);
+        let samples = self.handle.join().ok()?;
+        if samples.is_empty() {
+            return None;
+        }
+        let cpu_sum: f64 = samples.iter().map(|s| s.0).sum();
+        let mem_max = samples.iter().map(|s| s.1).max()?;
+        Some(json!({
+            "cpu_percent": cpu_sum / samples.len() as f64,
+            "mem_bytes": mem_max,
+            "samples": samples.len(),
+        }))
+    }
+}
+
 fn normalize_arch(arch: &str) -> &str {
     match arch {
         "aarch64" => "arm64",
@@ -1694,11 +2064,18 @@ fn measure_runs(
                     }
                 };
                 let label = format!("{}:{tier}:{c}c:{target}:{trial}", rig.host.class);
+                let sampler = Sampler::start();
                 let result = load
                     .run(target, tier, *port, &label)
                     .and_then(|r| check_report(&r, target, tier, *gated).map(|()| r));
+                let resources = sampler.finish();
                 match result {
-                    Ok(r) => reports[i].push(r),
+                    Ok(mut r) => {
+                        if let Some(res) = resources {
+                            r["resources"] = res;
+                        }
+                        reports[i].push(r);
+                    }
                     Err(e) => {
                         let logs = Server::logs();
                         problems.fail(target, format!("{tier} {c}c: {e}\n{logs}"));
@@ -1874,6 +2251,30 @@ fn competitive_perf_gate() {
         "competitive perf gate could not measure: {:#?}",
         problems.fatal
     );
+
+    // The absolute report: p50, p99, throughput and server CPU and memory per cell.
+    let published = published_report(&runs, &host.class);
+    let report_path = std::path::PathBuf::from(
+        std::env::var("KEEP_PERF_REPORT").unwrap_or_else(|_| REPORT_PATH_DEFAULT.to_string()),
+    );
+    if let Some(dir) = report_path.parent() {
+        std::fs::create_dir_all(dir).expect("create the perf report directory");
+    }
+    let json_text = serde_json::to_string_pretty(&published).expect("serialize perf report") + "\n";
+    std::fs::write(&report_path, json_text).expect("write the perf report");
+    let markdown = published_markdown(&published);
+    std::fs::write(report_path.with_extension("md"), &markdown).expect("write the perf report");
+    println!("PERF REPORT: {}", report_path.display());
+    print!("{markdown}");
+    let mut missing = Vec::new();
+    for (target, message) in published_problems(&published) {
+        if target == "keep" || role_for(&target) == "ratchet" {
+            missing.push(message);
+        } else {
+            println!("UNAVAILABLE (report-only): {message}");
+        }
+    }
+    assert!(missing.is_empty(), "perf report lacks fields: {missing:#?}");
 
     if record_mode.is_some() {
         let next = record(

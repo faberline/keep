@@ -49,6 +49,18 @@ jobs:
         env:
           KEEP_PERF_RECORD: ${{ inputs.record == '1' && '1' || '' }}
         run: cargo test --locked --release -p keep --test perf_gate_vs_kv competitive_perf_gate -- --ignored --exact --nocapture --test-threads=1
+      - name: Publish the report in the job summary
+        if: ${{ always() }}
+        run: |
+          if [ -f target/perf-report.md ]; then cat target/perf-report.md >> "$GITHUB_STEP_SUMMARY"; fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ always() }}
+        with:
+          name: perf-report
+          path: |
+            target/perf-report.json
+            target/perf-report.md
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: ${{ inputs.record == '1' }}
         with:
