@@ -980,3 +980,421 @@ fn test_tiered_blob_spill_on_write_and_memory_pressure() {
     assert_eq!(engine.get(&k1), Some(KvValue::Bytes(vec![1u8; 512])));
     assert_eq!(engine.get(&k2), Some(KvValue::Bytes(vec![2u8; 256])));
 }
+
+// ==================== tests for #348 (coverage of engine.rs, entry.rs, eviction.rs) ====================
+
+#[test]
+fn shard_incr_and_cas_error_paths() {
+    use crate::persistence::blob_store::BlobStore;
+
+    let shard = Shard::new();
+    shard.setnx("s".to_string(), KvValue::String("x".to_string()), None);
+    assert!(matches!(
+        shard.incr("s", 1),
+        Err(KvError::TypeMismatch { .. })
+    ));
+
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let store = BlobStore::new(temp_dir.path(), 1, 0).unwrap();
+    let blob = store
+        .store_value(&KvValue::Bytes(vec![1u8; 8]))
+        .unwrap()
+        .unwrap();
+    shard.set_entry("blob".to_string(), Entry::new_spilled(blob, None));
+    match shard.incr("blob", 1) {
+        Err(KvError::TypeMismatch { actual, .. }) => assert_eq!(actual, "SpilledBlob"),
+        other => panic!("expected TypeMismatch on a spilled key, got {other:?}"),
+    }
+    // cas on a spilled key compares the blob payload with the expected value
+    assert!(matches!(
+        shard.cas("blob", &KvValue::Bytes(vec![1u8; 8]), KvValue::Int(5), None),
+        Ok(true)
+    ));
+
+    assert!(matches!(
+        shard.cas("missing", &KvValue::Int(1), KvValue::Int(2), None),
+        Err(KvError::KeyNotFound(_))
+    ));
+
+    shard.setnx("n".to_string(), KvValue::Int(1), None);
+    assert!(matches!(
+        shard.cas("n", &KvValue::Int(99), KvValue::Int(2), None),
+        Ok(false)
+    ));
+    assert!(matches!(
+        shard.cas(
+            "n",
+            &KvValue::Int(1),
+            KvValue::Int(2),
+            Some(Duration::from_secs(60))
+        ),
+        Ok(true)
+    ));
+    let stored = shard.get("n").unwrap();
+    assert_eq!(stored.value, KvValue::Int(2));
+    assert!(stored.expires_at.is_some());
+}
+
+#[test]
+fn shard_unlock_and_extend_lock_branches() {
+    let shard = Shard::new();
+    assert!(shard.lock(
+        "lk".to_string(),
+        "alice".to_string(),
+        Duration::from_secs(60)
+    ));
+
+    assert!(matches!(
+        shard.unlock("lk", "bob"),
+        Err(KvError::LockOwnerMismatch { .. })
+    ));
+    assert!(matches!(
+        shard.extend_lock("lk", "bob", Duration::from_secs(90)),
+        Err(KvError::LockOwnerMismatch { .. })
+    ));
+    assert!(matches!(
+        shard.extend_lock("lk", "alice", Duration::from_secs(90)),
+        Ok(true)
+    ));
+
+    shard.setnx("int".to_string(), KvValue::Int(1), None);
+    assert!(matches!(
+        shard.unlock("int", "alice"),
+        Err(KvError::TypeMismatch { .. })
+    ));
+    assert!(matches!(
+        shard.extend_lock("int", "alice", Duration::from_secs(90)),
+        Err(KvError::TypeMismatch { .. })
+    ));
+
+    assert!(matches!(
+        shard.extend_lock("missing", "alice", Duration::from_secs(90)),
+        Ok(false)
+    ));
+    assert!(matches!(shard.unlock("missing", "alice"), Ok(false)));
+    assert!(matches!(shard.unlock("lk", "alice"), Ok(true)));
+}
+
+#[test]
+fn shard_scan_pttl_persist_getex_branches() {
+    let shard = Shard::new();
+    shard.setnx("a:1".to_string(), KvValue::Int(1), None);
+    shard.setnx("b:1".to_string(), KvValue::Int(2), None);
+    shard.set_entry(
+        "a:dead".to_string(),
+        Entry::new(KvValue::Int(3), Some(Duration::from_millis(1))),
+    );
+    thread::sleep(Duration::from_millis(5));
+
+    assert_eq!(shard.scan(Some("a:"), 10), vec!["a:1".to_string()]);
+    assert_eq!(shard.scan(None, 100).len(), 2);
+
+    assert_eq!(shard.pttl("missing"), -2);
+    assert_eq!(shard.pttl("a:1"), -1);
+    shard.setnx(
+        "t".to_string(),
+        KvValue::Int(1),
+        Some(Duration::from_secs(60)),
+    );
+    let remaining = shard.pttl("t");
+    assert!(remaining > 0 && remaining <= 60_000, "pttl was {remaining}");
+
+    assert_eq!(shard.persist("t"), 1);
+    assert_eq!(shard.persist("t"), 0);
+    assert_eq!(shard.persist("missing"), 0);
+
+    shard.setnx(
+        "g".to_string(),
+        KvValue::Int(1),
+        Some(Duration::from_secs(60)),
+    );
+    assert!(shard.getex("g", None, true).is_some());
+    assert_eq!(shard.pttl("g"), -1);
+    assert!(shard
+        .getex("g", Some(Duration::from_secs(60)), false)
+        .is_some());
+    assert!(shard.pttl("g") > 0);
+    assert!(shard.getex("g", None, false).is_some());
+    assert!(shard.getex("missing", None, false).is_none());
+    assert!(shard
+        .getex("missing", Some(Duration::from_secs(1)), false)
+        .is_none());
+}
+
+#[test]
+fn engine_persistence_accessors_without_persistence() {
+    let engine = KvEngine::new();
+    assert!(!engine.persistence_enabled());
+    assert_eq!(engine.fsync_interval_ms(), None);
+    assert!(engine.durability_barrier().is_none());
+}
+
+#[test]
+fn engine_persistence_accessors_with_persistence() {
+    use crate::persistence::handle::PersistenceHandle;
+    use crate::persistence::PersistenceConfig;
+
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let engine = Arc::new(KvEngine::new());
+    let config = PersistenceConfig {
+        data_dir: temp_dir.path().to_path_buf(),
+        ..Default::default()
+    };
+    let handle = Arc::new(PersistenceHandle::new(config, engine.clone()).unwrap());
+    engine.enable_persistence(handle);
+
+    assert!(engine.persistence_enabled());
+    assert!(engine.fsync_interval_ms().is_some());
+
+    // A write goes through log_wal on the enabled path.
+    engine
+        .set(&KvKey::new("p").unwrap(), KvValue::Int(1), None)
+        .unwrap();
+    assert!(engine.durability_barrier().is_some());
+}
+
+#[test]
+fn setex_and_psetex_set_a_ttl() {
+    let engine = KvEngine::new();
+    let key = KvKey::new("sx").unwrap();
+    engine.setex(&key, 60, KvValue::Int(1)).unwrap();
+    let ttl = engine.ttl(&key);
+    assert!((1..=60).contains(&ttl), "ttl was {ttl}");
+
+    let key2 = KvKey::new("px").unwrap();
+    engine.psetex(&key2, 60_000, KvValue::Int(2)).unwrap();
+    let pttl = engine.pttl(&key2);
+    assert!((1..=60_000).contains(&pttl), "pttl was {pttl}");
+}
+
+#[test]
+fn engine_len_and_is_empty() {
+    let engine = KvEngine::new();
+    assert_eq!(engine.len(), 0);
+    assert!(engine.is_empty());
+
+    engine
+        .set(&KvKey::new("x").unwrap(), KvValue::Int(1), None)
+        .unwrap();
+    assert_eq!(engine.len(), 1);
+    assert!(!engine.is_empty());
+}
+
+#[test]
+fn engine_export_import_and_dump_round_trip() {
+    let engine = KvEngine::with_shards(1);
+    assert!(engine.export_shard(usize::MAX).is_none());
+    assert!(!engine.import_shard(usize::MAX, HashMap::new()));
+
+    engine
+        .set(&KvKey::new("k1").unwrap(), KvValue::Int(1), None)
+        .unwrap();
+    engine
+        .set(
+            &KvKey::new("k2").unwrap(),
+            KvValue::Int(2),
+            Some(Duration::from_secs(60)),
+        )
+        .unwrap();
+
+    let exported = engine.export_shard(0).unwrap();
+    assert_eq!(exported.len(), 2);
+
+    let other = KvEngine::with_shards(1);
+    assert!(other.import_shard(0, exported));
+    assert_eq!(other.get(&KvKey::new("k1").unwrap()), Some(KvValue::Int(1)));
+    assert_eq!(other.get(&KvKey::new("k2").unwrap()), Some(KvValue::Int(2)));
+
+    assert_eq!(engine.dump_values().len(), 2);
+    let entries = engine.dump_entries();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        entries.iter().filter(|(_, _, ttl)| ttl.is_some()).count(),
+        1
+    );
+
+    // load_values stores the valid key and skips the empty key.
+    other.load_values(vec![
+        ("loaded".to_string(), KvValue::Int(3)),
+        (String::new(), KvValue::Int(4)),
+    ]);
+    assert_eq!(
+        other.get(&KvKey::new("loaded").unwrap()),
+        Some(KvValue::Int(3))
+    );
+    assert_eq!(other.len(), 3);
+}
+
+#[test]
+fn engine_import_shard_spills_large_values_to_blob_store() {
+    use crate::persistence::blob_store::BlobStore;
+
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let store = Arc::new(BlobStore::new(temp_dir.path(), 1024, 0).unwrap());
+    let engine = KvEngine::with_shards(1);
+    engine.enable_blob_store(store);
+
+    let mut map = HashMap::new();
+    map.insert(
+        "big".to_string(),
+        Entry::new(KvValue::Bytes(vec![9u8; 4096]), None),
+    );
+    map.insert("small".to_string(), Entry::new(KvValue::Int(1), None));
+    assert!(engine.import_shard(0, map));
+
+    assert_eq!(engine.spilled_keys(), 1);
+    assert_eq!(engine.used_disk_bytes(), 4096);
+    assert_eq!(
+        engine.get(&KvKey::new("big").unwrap()),
+        Some(KvValue::Bytes(vec![9u8; 4096]))
+    );
+    assert_eq!(
+        engine.get(&KvKey::new("small").unwrap()),
+        Some(KvValue::Int(1))
+    );
+}
+
+#[test]
+fn entry_materialize_value_reads_a_spilled_blob() {
+    use crate::persistence::blob_store::BlobStore;
+
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let store = BlobStore::new(temp_dir.path(), 1, 0).unwrap();
+    let original = KvValue::Bytes(vec![5u8; 64]);
+    let blob = store.store_value(&original).unwrap().unwrap();
+    let entry = Entry::new_spilled(blob, None);
+    assert_eq!(entry.materialize_value(), Some(original));
+}
+
+#[test]
+fn shard_set_default_and_expired_replace() {
+    let shard = Shard::default();
+    assert!(shard.set("a".to_string(), KvValue::Int(1), None).is_none());
+    assert_eq!(shard.get("a").unwrap().value, KvValue::Int(1));
+
+    shard.set_entry(
+        "e".to_string(),
+        Entry::new(KvValue::Int(2), Some(Duration::from_millis(1))),
+    );
+    thread::sleep(Duration::from_millis(5));
+    // replacing an expired entry removes the old one first
+    shard.set_entry("e".to_string(), Entry::new(KvValue::Int(3), None));
+    assert_eq!(shard.get("e").unwrap().value, KvValue::Int(3));
+}
+
+#[test]
+fn shard_getex_on_an_expired_key_returns_none() {
+    let shard = Shard::new();
+    shard.set_entry(
+        "exp".to_string(),
+        Entry::new(KvValue::Int(1), Some(Duration::from_millis(1))),
+    );
+    thread::sleep(Duration::from_millis(5));
+    assert!(shard.getex("exp", None, false).is_none());
+}
+
+#[test]
+fn engine_scan_stops_at_the_limit_and_default_constructs() {
+    let engine = KvEngine::with_shards(8);
+    for i in 0..20 {
+        engine
+            .set(
+                &KvKey::new(format!("s:{i}")).unwrap(),
+                KvValue::Int(i),
+                None,
+            )
+            .unwrap();
+    }
+    engine
+        .set(&KvKey::new("other").unwrap(), KvValue::Int(0), None)
+        .unwrap();
+
+    assert_eq!(engine.scan(None, 5).len(), 5);
+    assert_eq!(engine.scan(Some("s:"), 100).len(), 20);
+    assert!(engine.scan(Some("zz"), 10).is_empty());
+    assert!(KvEngine::default().is_empty());
+}
+
+#[test]
+fn dump_and_import_skip_expired_entries() {
+    let engine = KvEngine::with_shards(1);
+    engine
+        .set(&KvKey::new("keep").unwrap(), KvValue::Int(1), None)
+        .unwrap();
+    engine
+        .set(
+            &KvKey::new("gone").unwrap(),
+            KvValue::Int(2),
+            Some(Duration::from_millis(1)),
+        )
+        .unwrap();
+    thread::sleep(Duration::from_millis(5));
+
+    assert_eq!(
+        engine.dump_values(),
+        vec![("keep".to_string(), KvValue::Int(1))]
+    );
+    assert_eq!(engine.dump_entries().len(), 1);
+
+    let mut map = HashMap::new();
+    map.insert(
+        "old".to_string(),
+        Entry::new(KvValue::Int(3), Some(Duration::from_millis(1))),
+    );
+    thread::sleep(Duration::from_millis(5));
+    assert!(engine.import_shard(0, map));
+    assert!(engine.get(&KvKey::new("old").unwrap()).is_none());
+}
+
+#[test]
+fn blob_write_failure_keeps_the_value_in_ram() {
+    use crate::persistence::blob_store::BlobStore;
+
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let store = Arc::new(BlobStore::new(temp_dir.path(), 1024, 0).unwrap());
+    let engine = KvEngine::with_shards(1);
+    engine.enable_blob_store(store);
+    // the blob directory is gone, so every blob write fails
+    std::fs::remove_dir_all(temp_dir.path().join("blobs")).unwrap();
+
+    engine
+        .set(
+            &KvKey::new("big").unwrap(),
+            KvValue::Bytes(vec![1u8; 4096]),
+            None,
+        )
+        .unwrap();
+    assert_eq!(engine.spilled_keys(), 0);
+    assert_eq!(
+        engine.get(&KvKey::new("big").unwrap()),
+        Some(KvValue::Bytes(vec![1u8; 4096]))
+    );
+
+    let mut map = HashMap::new();
+    map.insert(
+        "imp".to_string(),
+        Entry::new(KvValue::Bytes(vec![2u8; 4096]), None),
+    );
+    assert!(engine.import_shard(0, map));
+    assert_eq!(engine.spilled_keys(), 0);
+    assert_eq!(
+        engine.get(&KvKey::new("imp").unwrap()),
+        Some(KvValue::Bytes(vec![2u8; 4096]))
+    );
+}
+
+#[test]
+fn entry_materialize_returns_none_when_the_blob_file_is_gone() {
+    use crate::persistence::blob_store::BlobStore;
+
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let store = BlobStore::new(temp_dir.path(), 1, 0).unwrap();
+    let blob = store
+        .store_value(&KvValue::Bytes(vec![4u8; 16]))
+        .unwrap()
+        .unwrap();
+    let entry = Entry::new_spilled(blob, None);
+    std::fs::remove_dir_all(temp_dir.path().join("blobs")).unwrap();
+    assert_eq!(entry.materialize_value(), None);
+    assert!(entry.materialize_into().is_none());
+}

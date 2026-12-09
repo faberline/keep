@@ -893,4 +893,6 @@ impl Default for KvEngine {
 }
 
 #[cfg(test)]
+mod eviction_tests;
+#[cfg(test)]
 mod unit_suite;
