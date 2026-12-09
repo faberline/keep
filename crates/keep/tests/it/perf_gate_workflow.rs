@@ -143,3 +143,72 @@ fn gate_fails_on_regression_above_threshold() {
         "the workflow uses `|| true`: a ratchet failure must fail the job"
     );
 }
+
+const RETRY_WORKFLOW: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../.github/workflows/keep-perf-gate-retry.yml"
+);
+
+fn retry_workflow() -> String {
+    std::fs::read_to_string(RETRY_WORKFLOW).unwrap_or_else(|e| {
+        panic!("read {RETRY_WORKFLOW}: {e} (the nightly perf gate retry workflow is missing)")
+    })
+}
+
+#[test]
+fn retry_runs_once_after_a_failed_scheduled_run() {
+    let text = retry_workflow();
+    for (needle, why) in [
+        ("workflow_run:", "no workflow_run trigger"),
+        (
+            "workflows: [\"keep-perf-gate\"]",
+            "the retry must watch keep-perf-gate",
+        ),
+        (
+            "types: [completed]",
+            "the retry must start when the run completes",
+        ),
+        (
+            "conclusion == 'failure'",
+            "the retry must start only after a failed run",
+        ),
+        (
+            "event == 'schedule'",
+            "the retry must not run for hand runs (record mode)",
+        ),
+        ("run_attempt == 1", "the retry must run at most once"),
+        ("rerun-failed-jobs", "the retry must re-run the failed jobs"),
+        (
+            "actions: write",
+            "the retry needs actions: write to re-run jobs",
+        ),
+    ] {
+        assert!(text.contains(needle), "{why}: `{needle}` is missing");
+    }
+}
+
+#[test]
+fn retry_workflow_hides_nothing_and_is_least_privilege() {
+    let text = retry_workflow();
+    for (needle, why) in [
+        ("continue-on-error", "the retry must not hide a failure"),
+        ("|| true", "the retry must not hide a failure"),
+        ("uses:", "the retry needs no action, so it pins none"),
+        ("0.373", "the retry must not change the threshold"),
+        (
+            "KEEP_PERF_THRESHOLD",
+            "the retry must not change the threshold",
+        ),
+        ("contents: write", "the retry must not write contents"),
+        ("pull_request", "the retry must not run on pull requests"),
+    ] {
+        assert!(!text.contains(needle), "{why}: found `{needle}`");
+    }
+    let gate = workflow();
+    assert_eq!(
+        gate.matches("competitive_perf_gate -- --ignored --exact")
+            .count(),
+        1,
+        "the gate must run the ratchet test once, so the retry cannot be a copy of it"
+    );
+}
