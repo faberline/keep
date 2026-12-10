@@ -980,3 +980,353 @@ fn test_tiered_blob_spill_on_write_and_memory_pressure() {
     assert_eq!(engine.get(&k1), Some(KvValue::Bytes(vec![1u8; 512])));
     assert_eq!(engine.get(&k2), Some(KvValue::Bytes(vec![2u8; 256])));
 }
+
+#[test]
+fn test_mget_mixed() {
+    let engine = KvEngine::new();
+    let a = KvKey::new("mget_a").unwrap();
+    let b = KvKey::new("mget_b").unwrap();
+    let missing = KvKey::new("mget_missing").unwrap();
+    engine.set(&a, KvValue::Int(1), None).unwrap();
+    engine.set(&b, KvValue::Int(2), None).unwrap();
+
+    assert_eq!(
+        engine.mget(&[&a, &b, &missing]),
+        vec![Some(KvValue::Int(1)), Some(KvValue::Int(2)), None]
+    );
+}
+
+#[test]
+fn test_mset_with_and_without_ttl() {
+    let engine = KvEngine::new();
+    let a = KvKey::new("mset_a").unwrap();
+    let b = KvKey::new("mset_b").unwrap();
+    let c = KvKey::new("mset_c").unwrap();
+
+    engine
+        .mset(&[(&a, KvValue::Int(1)), (&b, KvValue::Int(2))], None)
+        .unwrap();
+    assert_eq!(engine.get(&a), Some(KvValue::Int(1)));
+    assert_eq!(engine.ttl(&a), -1);
+
+    engine
+        .mset(&[(&c, KvValue::Int(3))], Some(Duration::from_secs(60)))
+        .unwrap();
+    let ttl = engine.ttl(&c);
+    assert!(ttl > 0 && ttl <= 60, "ttl {ttl}");
+}
+
+#[test]
+fn test_mdel_counts_existing_only() {
+    let engine = KvEngine::new();
+    let a = KvKey::new("mdel_a").unwrap();
+    let b = KvKey::new("mdel_b").unwrap();
+    let missing = KvKey::new("mdel_missing").unwrap();
+    engine.set(&a, KvValue::Int(1), None).unwrap();
+    engine.set(&b, KvValue::Int(2), None).unwrap();
+
+    assert_eq!(engine.mdel(&[&a, &b, &missing]), 2);
+    assert!(!engine.exists(&a));
+}
+
+#[test]
+fn test_mexists_mixed() {
+    let engine = KvEngine::new();
+    let a = KvKey::new("mexists_a").unwrap();
+    let missing = KvKey::new("mexists_missing").unwrap();
+    engine.set(&a, KvValue::Int(1), None).unwrap();
+
+    assert_eq!(engine.mexists(&[&a, &missing]), vec![true, false]);
+}
+
+#[test]
+fn test_expire_positive_and_nonpositive() {
+    let engine = KvEngine::new();
+    let a = KvKey::new("expire_a").unwrap();
+    let missing = KvKey::new("expire_missing").unwrap();
+    engine.set(&a, KvValue::Int(1), None).unwrap();
+
+    assert_eq!(engine.expire(&a, 100), 1);
+    let ttl = engine.ttl(&a);
+    assert!((1..=100).contains(&ttl), "ttl {ttl}");
+    assert_eq!(engine.expire(&missing, 100), 0);
+
+    assert_eq!(engine.expire(&a, 0), 1);
+    assert!(!engine.exists(&a));
+    assert_eq!(engine.expire(&missing, -1), 0);
+}
+
+#[test]
+fn test_pexpire_nonpositive() {
+    let engine = KvEngine::new();
+    let a = KvKey::new("pexpire_a").unwrap();
+    let missing = KvKey::new("pexpire_missing").unwrap();
+    engine.set(&a, KvValue::Int(1), None).unwrap();
+
+    assert_eq!(engine.pexpire(&a, 0), 1);
+    assert!(!engine.exists(&a));
+    assert_eq!(engine.pexpire(&missing, -5), 0);
+    assert_eq!(engine.pexpire(&missing, 5000), 0);
+}
+
+#[test]
+fn test_ttl_pttl_states() {
+    let engine = KvEngine::new();
+    let missing = KvKey::new("ttl_missing").unwrap();
+    let a = KvKey::new("ttl_a").unwrap();
+    let b = KvKey::new("ttl_b").unwrap();
+
+    assert_eq!(engine.ttl(&missing), -2);
+    assert_eq!(engine.pttl(&missing), -2);
+
+    engine.set(&a, KvValue::Int(1), None).unwrap();
+    assert_eq!(engine.ttl(&a), -1);
+    assert_eq!(engine.pttl(&a), -1);
+
+    engine
+        .set(&b, KvValue::Int(2), Some(Duration::from_secs(60)))
+        .unwrap();
+    let pttl = engine.pttl(&b);
+    assert!(pttl > 0 && pttl <= 60_000, "pttl {pttl}");
+}
+
+#[test]
+fn test_persist_missing_key() {
+    let engine = KvEngine::new();
+    let missing = KvKey::new("persist_missing").unwrap();
+
+    assert_eq!(engine.persist(&missing), 0);
+}
+
+#[test]
+fn test_getex_plain_read() {
+    let engine = KvEngine::new();
+    let a = KvKey::new("getex_a").unwrap();
+    let missing = KvKey::new("getex_missing").unwrap();
+    engine
+        .set(&a, KvValue::Int(7), Some(Duration::from_secs(60)))
+        .unwrap();
+
+    assert_eq!(engine.getex(&a, None, false), Some(KvValue::Int(7)));
+    assert!(engine.ttl(&a) > 0);
+    assert_eq!(engine.getex(&missing, None, false), None);
+}
+
+#[test]
+fn test_engine_set_ops() {
+    let engine = KvEngine::new();
+    let k = KvKey::new("set_ops").unwrap();
+
+    assert_eq!(
+        engine
+            .sadd(&k, vec!["a".to_string(), "b".to_string(), "a".to_string()])
+            .unwrap(),
+        2
+    );
+    assert_eq!(engine.scard(&k).unwrap(), 2);
+    assert!(engine.sismember(&k, "a").unwrap());
+    assert!(!engine.sismember(&k, "zz").unwrap());
+
+    let mut members = engine.smembers(&k).unwrap();
+    members.sort();
+    assert_eq!(members, vec!["a".to_string(), "b".to_string()]);
+
+    assert_eq!(engine.srem(&k, vec!["a".to_string()]).unwrap(), 1);
+    assert_eq!(engine.scard(&k).unwrap(), 1);
+}
+
+#[test]
+fn test_engine_zset_ops() {
+    let engine = KvEngine::new();
+    let k = KvKey::new("zset_ops").unwrap();
+
+    assert_eq!(
+        engine
+            .zadd(&k, vec![("a".to_string(), 1.0), ("b".to_string(), 2.0)])
+            .unwrap(),
+        2
+    );
+    assert_eq!(engine.zcard(&k).unwrap(), 2);
+    assert_eq!(engine.zscore(&k, "b").unwrap(), Some(2.0));
+    assert_eq!(engine.zscore(&k, "zz").unwrap(), None);
+    assert_eq!(engine.zincrby(&k, "a", 5.0).unwrap(), 6.0);
+    assert_eq!(engine.zrank(&k, "b").unwrap(), Some(0));
+    assert_eq!(
+        engine.zrange(&k, 0, -1).unwrap(),
+        vec![("b".to_string(), 2.0), ("a".to_string(), 6.0)]
+    );
+    assert_eq!(engine.zrem(&k, vec!["b".to_string()]).unwrap(), 1);
+    assert_eq!(engine.zcard(&k).unwrap(), 1);
+}
+
+#[test]
+fn test_engine_hash_numeric_ops() {
+    let engine = KvEngine::new();
+    let k = KvKey::new("hash_ops").unwrap();
+
+    assert_eq!(engine.hincrby(&k, "n", 5).unwrap(), 5);
+    assert_eq!(engine.hincrby(&k, "n", -2).unwrap(), 3);
+    assert_eq!(engine.hincrbyfloat(&k, "f", 1.5).unwrap(), 1.5);
+    assert!(engine.hexists(&k, "n").unwrap());
+    assert!(!engine.hexists(&k, "zz").unwrap());
+    assert_eq!(engine.hlen(&k).unwrap(), 2);
+    assert_eq!(engine.hdel(&k, &["n"]).unwrap(), 1);
+    assert_eq!(engine.hlen(&k).unwrap(), 1);
+}
+
+#[test]
+fn test_engine_list_pop_empty_and_len() {
+    let engine = KvEngine::new();
+    let missing = KvKey::new("list_empty_missing").unwrap();
+
+    assert_eq!(engine.lpop(&missing), None);
+    assert_eq!(engine.rpop(&missing), None);
+    assert_eq!(engine.llen(&missing).unwrap(), 0);
+    assert_eq!(engine.lrange(&missing, 0, -1).unwrap(), Vec::new());
+}
+
+#[test]
+fn test_engine_collection_wrong_type_errors() {
+    let engine = KvEngine::new();
+    let s = KvKey::new("wrong_type_string").unwrap();
+    engine.set(&s, KvValue::Int(1), None).unwrap();
+
+    assert!(matches!(
+        engine.hget(&s, "f"),
+        Err(KvError::TypeMismatch { .. })
+    ));
+    assert!(matches!(engine.llen(&s), Err(KvError::TypeMismatch { .. })));
+    assert!(matches!(
+        engine.lrange(&s, 0, -1),
+        Err(KvError::TypeMismatch { .. })
+    ));
+    assert!(matches!(
+        engine.scard(&s),
+        Err(KvError::TypeMismatch { .. })
+    ));
+    assert!(matches!(
+        engine.zcard(&s),
+        Err(KvError::TypeMismatch { .. })
+    ));
+    assert!(matches!(
+        engine.lpush(&s, vec![KvValue::Int(1)]),
+        Err(KvError::TypeMismatch { .. })
+    ));
+}
+
+#[test]
+fn test_list_push_on_expired_key_starts_new_list() {
+    let engine = KvEngine::new();
+    let k = KvKey::new("list_expired_l").unwrap();
+    let r = KvKey::new("list_expired_r").unwrap();
+    engine
+        .set(&k, KvValue::Int(1), Some(Duration::from_millis(1)))
+        .unwrap();
+    engine
+        .set(&r, KvValue::Int(1), Some(Duration::from_millis(1)))
+        .unwrap();
+    thread::sleep(Duration::from_millis(20));
+
+    assert_eq!(engine.lpush(&k, vec![KvValue::Int(9)]).unwrap(), 1);
+    assert_eq!(engine.llen(&k).unwrap(), 1);
+
+    assert_eq!(engine.rpush(&r, vec![KvValue::Int(9)]).unwrap(), 1);
+    assert_eq!(engine.llen(&r).unwrap(), 1);
+}
+
+#[test]
+fn test_list_lpush_order() {
+    let engine = KvEngine::new();
+    let k = KvKey::new("list_order").unwrap();
+
+    assert_eq!(
+        engine
+            .lpush(&k, vec![KvValue::Int(1), KvValue::Int(2)])
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        engine.lrange(&k, 0, -1).unwrap(),
+        vec![KvValue::Int(2), KvValue::Int(1)]
+    );
+
+    assert_eq!(engine.rpush(&k, vec![KvValue::Int(3)]).unwrap(), 3);
+    let items = engine.lrange(&k, 0, -1).unwrap();
+    assert_eq!(items.last(), Some(&KvValue::Int(3)));
+}
+
+#[test]
+fn test_list_pop_last_element_removes_key() {
+    let engine = KvEngine::new();
+
+    let one_l = KvKey::new("pop_one_l").unwrap();
+    engine.rpush(&one_l, vec![KvValue::Int(1)]).unwrap();
+    assert_eq!(engine.lpop(&one_l), Some(KvValue::Int(1)));
+    assert!(!engine.exists(&one_l));
+
+    let one_r = KvKey::new("pop_one_r").unwrap();
+    engine.rpush(&one_r, vec![KvValue::Int(1)]).unwrap();
+    assert_eq!(engine.rpop(&one_r), Some(KvValue::Int(1)));
+    assert!(!engine.exists(&one_r));
+
+    let two_l = KvKey::new("pop_two_l").unwrap();
+    engine
+        .rpush(&two_l, vec![KvValue::Int(1), KvValue::Int(2)])
+        .unwrap();
+    assert_eq!(engine.lpop(&two_l), Some(KvValue::Int(1)));
+    assert_eq!(engine.llen(&two_l).unwrap(), 1);
+
+    let two_r = KvKey::new("pop_two_r").unwrap();
+    engine
+        .rpush(&two_r, vec![KvValue::Int(1), KvValue::Int(2)])
+        .unwrap();
+    assert_eq!(engine.rpop(&two_r), Some(KvValue::Int(2)));
+    assert_eq!(engine.llen(&two_r).unwrap(), 1);
+}
+
+#[test]
+fn test_list_pop_wrong_type_and_expired() {
+    let engine = KvEngine::new();
+
+    let s = KvKey::new("pop_wrong_type").unwrap();
+    engine.set(&s, KvValue::Int(1), None).unwrap();
+    assert_eq!(engine.lpop(&s), None);
+    assert_eq!(engine.rpop(&s), None);
+
+    let k = KvKey::new("pop_expired").unwrap();
+    engine
+        .set(&k, KvValue::Int(1), Some(Duration::from_millis(1)))
+        .unwrap();
+    thread::sleep(Duration::from_millis(20));
+    assert_eq!(engine.lpop(&k), None);
+    assert_eq!(engine.rpop(&k), None);
+    assert_eq!(engine.llen(&k).unwrap(), 0);
+    assert_eq!(engine.lrange(&k, 0, -1).unwrap(), Vec::new());
+}
+
+#[test]
+fn test_lrange_bounds() {
+    let engine = KvEngine::new();
+    let k = KvKey::new("lrange_bounds").unwrap();
+    engine
+        .rpush(&k, vec![KvValue::Int(1), KvValue::Int(2), KvValue::Int(3)])
+        .unwrap();
+
+    assert_eq!(engine.lrange(&k, 5, 10).unwrap(), Vec::new());
+    assert_eq!(engine.lrange(&k, 2, 0).unwrap(), Vec::new());
+    assert_eq!(
+        engine.lrange(&k, -100, 1).unwrap(),
+        vec![KvValue::Int(1), KvValue::Int(2)]
+    );
+    assert_eq!(engine.lrange(&k, 0, -100).unwrap(), Vec::new());
+}
+
+#[test]
+fn test_lrange_on_empty_list_entry() {
+    let engine = KvEngine::new();
+    let k = KvKey::new("lrange_empty_entry").unwrap();
+
+    // An empty push on a missing key stores an empty list entry.
+    assert_eq!(engine.lpush(&k, Vec::new()).unwrap(), 0);
+    assert_eq!(engine.lrange(&k, 0, -1).unwrap(), Vec::new());
+}
