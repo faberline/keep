@@ -68,7 +68,7 @@ category = "efficiency"
 # AW-EC-END
 
 [standards.coverage]
-line = 86.41   # measured by the PR CI run (test-coverage job, cargo llvm-cov over the workspace tests)
+line = 86.36   # measured by the PR CI run (test-coverage job, cargo llvm-cov over the workspace tests)
 target = 100
 
 [[standards.release.exception]]
