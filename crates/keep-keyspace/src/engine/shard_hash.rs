@@ -256,3 +256,193 @@ impl Shard {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    /// Set a key that is already expired (1 ms TTL, then wait).
+    fn set_expired(shard: &Shard, key: &str) {
+        shard.set_entry(
+            key.to_string(),
+            Entry::new(KvValue::Int(1), Some(Duration::from_millis(1))),
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    /// Set a key that holds an Int (wrong type for hash ops).
+    fn set_wrong_type(shard: &Shard, key: &str) {
+        shard.set_entry(key.to_string(), Entry::new(KvValue::Int(1), None));
+    }
+
+    #[test]
+    fn hash_ops_on_wrong_type_return_type_mismatch() {
+        let shard = Shard::new();
+        set_wrong_type(&shard, "s");
+        assert!(matches!(
+            shard.hset("s", vec![("f".to_string(), KvValue::Int(1))]),
+            Err(KvError::TypeMismatch { .. })
+        ));
+        assert!(matches!(
+            shard.hget("s", "f"),
+            Err(KvError::TypeMismatch { .. })
+        ));
+        assert!(matches!(
+            shard.hmget("s", &["f"]),
+            Err(KvError::TypeMismatch { .. })
+        ));
+        assert!(matches!(
+            shard.hgetall("s"),
+            Err(KvError::TypeMismatch { .. })
+        ));
+        assert!(matches!(
+            shard.hdel("s", &["f"]),
+            Err(KvError::TypeMismatch { .. })
+        ));
+        assert!(matches!(
+            shard.hexists("s", "f"),
+            Err(KvError::TypeMismatch { .. })
+        ));
+        assert!(matches!(shard.hlen("s"), Err(KvError::TypeMismatch { .. })));
+        assert!(matches!(
+            shard.hincrby("s", "f", 1),
+            Err(KvError::TypeMismatch { .. })
+        ));
+        assert!(matches!(
+            shard.hincrbyfloat("s", "f", 1.0),
+            Err(KvError::TypeMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn hash_ops_on_missing_or_expired_key() {
+        let shard = Shard::new();
+        set_expired(&shard, "e");
+        for k in ["m", "e"] {
+            assert_eq!(shard.hget(k, "f").unwrap(), None);
+            assert_eq!(shard.hmget(k, &["a", "b"]).unwrap(), vec![None, None]);
+            assert_eq!(shard.hgetall(k).unwrap(), HashMap::new());
+            assert_eq!(shard.hdel(k, &["f"]).unwrap(), 0);
+            assert!(!shard.hexists(k, "f").unwrap());
+            assert_eq!(shard.hlen(k).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn hset_on_expired_key_creates_new_hash() {
+        let shard = Shard::new();
+        set_expired(&shard, "e");
+        assert_eq!(
+            shard
+                .hset("e", vec![("f".to_string(), KvValue::Int(1))])
+                .unwrap(),
+            1
+        );
+        assert_eq!(shard.hget("e", "f").unwrap(), Some(KvValue::Int(1)));
+    }
+
+    #[test]
+    fn hincrby_on_expired_key_creates_new_hash() {
+        let shard = Shard::new();
+        set_expired(&shard, "e");
+        assert_eq!(shard.hincrby("e", "n", 4).unwrap(), 4);
+    }
+
+    #[test]
+    fn hincrbyfloat_on_expired_key_creates_new_hash() {
+        let shard = Shard::new();
+        set_expired(&shard, "e");
+        assert_eq!(shard.hincrbyfloat("e", "x", 1.5).unwrap(), 1.5);
+    }
+
+    #[test]
+    fn hincrby_overflow_returns_storage_error() {
+        let shard = Shard::new();
+        assert_eq!(shard.hincrby("k", "n", i64::MAX).unwrap(), i64::MAX);
+        assert!(matches!(
+            shard.hincrby("k", "n", 1),
+            Err(KvError::Storage(_))
+        ));
+        assert_eq!(shard.hget("k", "n").unwrap(), Some(KvValue::Int(i64::MAX)));
+    }
+
+    #[test]
+    fn hincrby_on_non_integer_field_returns_storage_error() {
+        let shard = Shard::new();
+        shard
+            .hset(
+                "k",
+                vec![("s".to_string(), KvValue::String("x".to_string()))],
+            )
+            .unwrap();
+        assert!(matches!(
+            shard.hincrby("k", "s", 1),
+            Err(KvError::Storage(_))
+        ));
+    }
+
+    #[test]
+    fn hincrbyfloat_on_non_number_field_returns_storage_error() {
+        let shard = Shard::new();
+        shard
+            .hset(
+                "k",
+                vec![("s".to_string(), KvValue::String("x".to_string()))],
+            )
+            .unwrap();
+        assert!(matches!(
+            shard.hincrbyfloat("k", "s", 1.0),
+            Err(KvError::Storage(_))
+        ));
+    }
+
+    #[test]
+    fn hincrbyfloat_nan_or_infinity_returns_storage_error() {
+        let shard = Shard::new();
+        assert_eq!(shard.hincrbyfloat("k", "x", 1.0).unwrap(), 1.0);
+        assert!(matches!(
+            shard.hincrbyfloat("k", "x", f64::INFINITY),
+            Err(KvError::Storage(_))
+        ));
+        assert!(matches!(
+            shard.hincrbyfloat("k", "x", f64::NAN),
+            Err(KvError::Storage(_))
+        ));
+    }
+
+    #[test]
+    fn hincrbyfloat_on_missing_field_of_existing_hash() {
+        let shard = Shard::new();
+        shard
+            .hset("k", vec![("a".to_string(), KvValue::Int(1))])
+            .unwrap();
+        assert_eq!(shard.hincrbyfloat("k", "x", 1.5).unwrap(), 1.5);
+        assert_eq!(shard.hget("k", "a").unwrap(), Some(KvValue::Int(1)));
+    }
+
+    #[test]
+    fn hset_existing_field_counts_only_new_fields() {
+        let shard = Shard::new();
+        assert_eq!(
+            shard
+                .hset("k", vec![("a".to_string(), KvValue::Int(1))])
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            shard
+                .hset(
+                    "k",
+                    vec![
+                        ("a".to_string(), KvValue::Int(2)),
+                        ("b".to_string(), KvValue::Int(3)),
+                    ],
+                )
+                .unwrap(),
+            1
+        );
+        assert_eq!(shard.hget("k", "a").unwrap(), Some(KvValue::Int(2)));
+    }
+}
