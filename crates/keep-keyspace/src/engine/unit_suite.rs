@@ -1330,3 +1330,699 @@ fn test_lrange_on_empty_list_entry() {
     assert_eq!(engine.lpush(&k, Vec::new()).unwrap(), 0);
     assert_eq!(engine.lrange(&k, 0, -1).unwrap(), Vec::new());
 }
+
+// ==================== Coverage of engine.rs, engine/entry.rs, engine/eviction.rs ====================
+
+#[test]
+fn shard_incr_and_cas_error_paths() {
+    use crate::persistence::blob_store::BlobStore;
+    use tempfile::TempDir;
+
+    let temp_dir = TempDir::new().unwrap();
+    let store = BlobStore::new(temp_dir.path(), 1024, 0).unwrap();
+    let shard = Shard::new();
+
+    // incr on a String value is a type mismatch
+    shard.set("s".to_string(), KvValue::String("x".to_string()), None);
+    assert!(matches!(
+        shard.incr("s", 1),
+        Err(KvError::TypeMismatch { .. })
+    ));
+
+    // incr on a spilled entry is a type mismatch that names the blob
+    let blob = store
+        .store_value(&KvValue::Bytes(vec![9u8; 2048]))
+        .unwrap()
+        .unwrap();
+    shard.set_entry("spilled".to_string(), Entry::new_spilled(blob, None));
+    match shard.incr("spilled", 1) {
+        Err(KvError::TypeMismatch { actual, .. }) => assert_eq!(actual, "SpilledBlob"),
+        other => panic!("expected TypeMismatch, got {other:?}"),
+    }
+
+    // cas on a missing key is KeyNotFound
+    assert!(matches!(
+        shard.cas("missing", &KvValue::Int(1), KvValue::Int(2), None),
+        Err(KvError::KeyNotFound(_))
+    ));
+
+    // cas with a wrong expected value changes nothing
+    shard.set("n".to_string(), KvValue::Int(5), None);
+    assert!(!shard
+        .cas("n", &KvValue::Int(4), KvValue::Int(6), None)
+        .unwrap());
+    assert_eq!(shard.get("n").unwrap().value, KvValue::Int(5));
+
+    // cas with the right value and a TTL sets the expiry
+    assert!(shard
+        .cas(
+            "n",
+            &KvValue::Int(5),
+            KvValue::Int(6),
+            Some(Duration::from_secs(60))
+        )
+        .unwrap());
+    assert_eq!(shard.get("n").unwrap().value, KvValue::Int(6));
+    let ttl = shard.ttl("n");
+    assert!((1..=60).contains(&ttl), "ttl was {ttl}");
+
+    // cas on a spilled entry compares the value read from disk
+    let blob = store
+        .store_value(&KvValue::Bytes(vec![3u8; 2048]))
+        .unwrap()
+        .unwrap();
+    shard.set_entry("sp".to_string(), Entry::new_spilled(blob, None));
+    assert!(!shard
+        .cas(
+            "sp",
+            &KvValue::Bytes(vec![4u8; 2048]),
+            KvValue::Int(1),
+            None
+        )
+        .unwrap());
+    assert!(shard
+        .cas(
+            "sp",
+            &KvValue::Bytes(vec![3u8; 2048]),
+            KvValue::Int(1),
+            None
+        )
+        .unwrap());
+    assert_eq!(shard.get("sp").unwrap().value, KvValue::Int(1));
+}
+
+#[test]
+fn shard_unlock_and_extend_lock_branches() {
+    let shard = Shard::new();
+
+    // a missing key: nothing to release or extend
+    assert!(!shard.unlock("nokey", "a").unwrap());
+    assert!(!shard
+        .extend_lock("nokey", "a", Duration::from_secs(60))
+        .unwrap());
+
+    // the lock is held by "a"
+    assert!(shard.lock("lk".to_string(), "a".to_string(), Duration::from_secs(60)));
+    assert!(matches!(
+        shard.unlock("lk", "b"),
+        Err(KvError::LockOwnerMismatch { .. })
+    ));
+    assert!(matches!(
+        shard.extend_lock("lk", "b", Duration::from_secs(60)),
+        Err(KvError::LockOwnerMismatch { .. })
+    ));
+    assert!(shard
+        .extend_lock("lk", "a", Duration::from_secs(120))
+        .unwrap());
+
+    // a key that is not a lock is a type mismatch for both calls
+    shard.set("num".to_string(), KvValue::Int(1), None);
+    assert!(matches!(
+        shard.unlock("num", "a"),
+        Err(KvError::TypeMismatch { .. })
+    ));
+    assert!(matches!(
+        shard.extend_lock("num", "a", Duration::from_secs(60)),
+        Err(KvError::TypeMismatch { .. })
+    ));
+
+    // the owner releases the lock
+    assert!(shard.unlock("lk", "a").unwrap());
+    assert!(shard.get("lk").is_none());
+}
+
+#[test]
+fn shard_scan_pttl_persist_getex_branches() {
+    let shard = Shard::new();
+    shard.set("a:1".to_string(), KvValue::Int(1), None);
+    shard.set("a:2".to_string(), KvValue::Int(2), None);
+    shard.set("b:1".to_string(), KvValue::Int(3), None);
+    shard.set(
+        "a:gone".to_string(),
+        KvValue::Int(4),
+        Some(Duration::from_millis(1)),
+    );
+    thread::sleep(Duration::from_millis(5));
+
+    // scan skips expired keys and applies the prefix
+    let mut keys = shard.scan(Some("a:"), 10);
+    keys.sort();
+    assert_eq!(keys, vec!["a:1".to_string(), "a:2".to_string()]);
+    assert_eq!(shard.scan(None, 10).len(), 3);
+
+    // pttl: -2 for a missing key, -1 for no TTL, positive with a TTL
+    assert_eq!(shard.pttl("missing"), -2);
+    assert_eq!(shard.pttl("a:1"), -1);
+    assert_eq!(shard.expire("a:1", Duration::from_secs(60)), 1);
+    let pttl = shard.pttl("a:1");
+    assert!(pttl > 0 && pttl <= 60_000, "pttl was {pttl}");
+
+    // persist: 1 when a TTL was removed, 0 otherwise
+    assert_eq!(shard.persist("a:1"), 1);
+    assert_eq!(shard.persist("a:1"), 0);
+    assert_eq!(shard.persist("missing"), 0);
+    assert_eq!(shard.pttl("a:1"), -1);
+
+    // getex on the read path (no TTL change)
+    assert_eq!(
+        shard.getex("a:2", None, false).unwrap().value,
+        KvValue::Int(2)
+    );
+    assert!(shard.getex("missing", None, false).is_none());
+
+    // getex sets a TTL, then removes it
+    assert!(shard
+        .getex("a:2", Some(Duration::from_secs(60)), false)
+        .is_some());
+    assert!(shard.pttl("a:2") > 0);
+    assert_eq!(
+        shard.getex("a:2", None, true).unwrap().value,
+        KvValue::Int(2)
+    );
+    assert_eq!(shard.pttl("a:2"), -1);
+
+    // getex on an expired key returns nothing
+    shard.set(
+        "tmp".to_string(),
+        KvValue::Int(1),
+        Some(Duration::from_millis(1)),
+    );
+    thread::sleep(Duration::from_millis(5));
+    assert!(shard.getex("tmp", None, false).is_none());
+    assert!(shard
+        .getex("tmp", Some(Duration::from_secs(1)), false)
+        .is_none());
+}
+
+#[test]
+fn shard_set_replaces_an_expired_entry() {
+    let shard = Shard::new();
+    shard.set(
+        "k".to_string(),
+        KvValue::Int(1),
+        Some(Duration::from_millis(1)),
+    );
+    thread::sleep(Duration::from_millis(5));
+    shard.set("k".to_string(), KvValue::Int(2), None);
+    assert_eq!(shard.get("k").unwrap().value, KvValue::Int(2));
+    assert_eq!(shard.len(), 1);
+}
+
+#[test]
+fn engine_persistence_accessors_without_persistence() {
+    let engine = KvEngine::with_shards(2);
+    assert!(!engine.persistence_enabled());
+    assert_eq!(engine.fsync_interval_ms(), None);
+    assert!(engine.durability_barrier().is_none());
+}
+
+#[test]
+fn engine_persistence_accessors_with_persistence() {
+    use crate::persistence::{PersistenceConfig, PersistenceHandle};
+    use tempfile::TempDir;
+
+    let temp_dir = TempDir::new().unwrap();
+    let engine = Arc::new(KvEngine::with_shards(2));
+    let handle =
+        PersistenceHandle::new(PersistenceConfig::new(temp_dir.path()), engine.clone()).unwrap();
+    engine.enable_persistence(Arc::new(handle));
+
+    assert!(engine.persistence_enabled());
+    assert!(engine.fsync_interval_ms().is_some());
+
+    // a write takes the WAL path, and a barrier is issued for it
+    engine
+        .set(&KvKey::new("wal").unwrap(), KvValue::Int(1), None)
+        .unwrap();
+    assert!(engine.durability_barrier().is_some());
+}
+
+#[test]
+fn setex_and_psetex_set_a_ttl() {
+    let engine = KvEngine::with_shards(4);
+    let key = KvKey::new("sx").unwrap();
+    engine.setex(&key, 60, KvValue::Int(1)).unwrap();
+    let ttl = engine.ttl(&key);
+    assert!((1..=60).contains(&ttl), "ttl was {ttl}");
+
+    let key2 = KvKey::new("px").unwrap();
+    engine.psetex(&key2, 60_000, KvValue::Int(2)).unwrap();
+    let pttl = engine.pttl(&key2);
+    assert!((1..=60_000).contains(&pttl), "pttl was {pttl}");
+}
+
+#[test]
+fn engine_len_and_is_empty() {
+    let engine = KvEngine::with_shards(4);
+    assert_eq!(engine.len(), 0);
+    assert!(engine.is_empty());
+
+    engine
+        .set(&KvKey::new("one").unwrap(), KvValue::Int(1), None)
+        .unwrap();
+    assert_eq!(engine.len(), 1);
+    assert!(!engine.is_empty());
+}
+
+#[test]
+fn engine_scan_respects_prefix_and_limit() {
+    let engine = KvEngine::with_shards(4);
+    for i in 0..5 {
+        engine
+            .set(
+                &KvKey::new(format!("a:{i}")).unwrap(),
+                KvValue::Int(i),
+                None,
+            )
+            .unwrap();
+    }
+    engine
+        .set(&KvKey::new("b:0").unwrap(), KvValue::Int(0), None)
+        .unwrap();
+
+    assert_eq!(engine.scan(None, 100).len(), 6);
+    assert_eq!(engine.scan(Some("a:"), 100).len(), 5);
+    assert!(!engine.scan(Some("a:"), 3).is_empty());
+    assert!(engine.scan(Some("a:"), 3).len() <= 3);
+    assert_eq!(engine.scan(None, 1).len(), 1);
+}
+
+#[test]
+fn engine_export_import_and_dump_round_trip() {
+    use std::collections::HashMap;
+
+    let engine = KvEngine::with_shards(1);
+    assert!(engine.export_shard(usize::MAX).is_none());
+    assert!(!engine.import_shard(usize::MAX, HashMap::new()));
+
+    engine
+        .set(&KvKey::new("k1").unwrap(), KvValue::Int(1), None)
+        .unwrap();
+    engine
+        .set(
+            &KvKey::new("k2").unwrap(),
+            KvValue::String("v".to_string()),
+            Some(Duration::from_secs(60)),
+        )
+        .unwrap();
+
+    let exported = engine.export_shard(0).unwrap();
+    assert_eq!(exported.len(), 2);
+
+    let other = KvEngine::with_shards(1);
+    assert!(other.import_shard(0, exported));
+    assert_eq!(other.get(&KvKey::new("k1").unwrap()), Some(KvValue::Int(1)));
+    assert_eq!(
+        other.get(&KvKey::new("k2").unwrap()),
+        Some(KvValue::String("v".to_string()))
+    );
+
+    // an expired key is in the shard but not in the dumps
+    engine
+        .set(
+            &KvKey::new("gone").unwrap(),
+            KvValue::Int(9),
+            Some(Duration::from_millis(1)),
+        )
+        .unwrap();
+    thread::sleep(Duration::from_millis(5));
+    assert_eq!(engine.dump_values().len(), 2);
+    let entries = engine.dump_entries();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        entries.iter().filter(|(_, _, ttl)| ttl.is_some()).count(),
+        1
+    );
+
+    // load_values skips a key that KvKey rejects (the empty key)
+    let loaded = KvEngine::with_shards(1);
+    loaded.load_values(vec![
+        ("k".to_string(), KvValue::Int(1)),
+        (String::new(), KvValue::Int(2)),
+    ]);
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded.get(&KvKey::new("k").unwrap()), Some(KvValue::Int(1)));
+
+    // the Default constructors are empty
+    assert!(Shard::default().is_empty());
+    assert!(KvEngine::default().is_empty());
+}
+
+#[test]
+fn import_shard_spills_large_values_to_blob_store() {
+    use crate::persistence::blob_store::BlobStore;
+    use std::collections::HashMap;
+    use tempfile::TempDir;
+
+    let temp_dir = TempDir::new().unwrap();
+    // one shard, so that every key is read from the shard that imports it
+    let engine = KvEngine::with_shards(1);
+    engine.enable_blob_store(Arc::new(BlobStore::new(temp_dir.path(), 1024, 0).unwrap()));
+
+    let mut entries = HashMap::new();
+    entries.insert(
+        "big".to_string(),
+        Entry::new(KvValue::Bytes(vec![5u8; 4096]), None),
+    );
+    entries.insert("small".to_string(), Entry::new(KvValue::Int(7), None));
+    assert!(engine.import_shard(0, entries));
+
+    assert_eq!(engine.spilled_keys(), 1);
+    assert_eq!(engine.used_disk_bytes(), 4096);
+    assert_eq!(
+        engine.get(&KvKey::new("big").unwrap()),
+        Some(KvValue::Bytes(vec![5u8; 4096]))
+    );
+    assert_eq!(
+        engine.get(&KvKey::new("small").unwrap()),
+        Some(KvValue::Int(7))
+    );
+}
+
+#[test]
+fn entry_materialize_value_reads_a_spilled_blob() {
+    use crate::persistence::blob_store::BlobStore;
+    use tempfile::TempDir;
+
+    let temp_dir = TempDir::new().unwrap();
+    let store = BlobStore::new(temp_dir.path(), 1024, 0).unwrap();
+    let payload = vec![8u8; 2048];
+    let blob = store
+        .store_value(&KvValue::Bytes(payload.clone()))
+        .unwrap()
+        .unwrap();
+
+    let spilled = Entry::new_spilled(blob, None);
+    assert_eq!(spilled.materialize_value(), Some(KvValue::Bytes(payload)));
+    let inline = Entry::new(KvValue::Int(5), None);
+    assert_eq!(inline.materialize_value(), Some(KvValue::Int(5)));
+}
+
+#[test]
+fn estimate_value_size_covers_every_variant() {
+    use std::collections::{BTreeMap, HashSet};
+
+    assert_eq!(Shard::estimate_value_size(&KvValue::Int(1)), 8);
+    assert_eq!(Shard::estimate_value_size(&KvValue::Float(1.5)), 8);
+    assert_eq!(
+        Shard::estimate_value_size(&KvValue::Decimal(Decimal::ONE)),
+        16
+    );
+    assert_eq!(
+        Shard::estimate_value_size(&KvValue::String("abc".to_string())),
+        27
+    );
+    assert_eq!(
+        Shard::estimate_value_size(&KvValue::Bytes(vec![0u8; 10])),
+        34
+    );
+    assert_eq!(
+        Shard::estimate_value_size(&KvValue::List(vec![KvValue::Int(1), KvValue::Int(2)])),
+        40
+    );
+
+    let mut map = HashMap::new();
+    map.insert("ab".to_string(), KvValue::Int(1));
+    assert_eq!(Shard::estimate_value_size(&KvValue::Map(map)), 58);
+
+    let mut set = HashSet::new();
+    set.insert("ab".to_string());
+    assert_eq!(Shard::estimate_value_size(&KvValue::Set(set)), 50);
+
+    let mut zset = BTreeMap::new();
+    zset.insert("ab".to_string(), 1.0);
+    assert_eq!(Shard::estimate_value_size(&KvValue::SortedSet(zset)), 58);
+
+    assert_eq!(Shard::estimate_value_size(&KvValue::Null), 0);
+}
+
+#[test]
+fn sample_eviction_candidate_picks_lru_and_lfu() {
+    let shard = Shard::new();
+    // "d" is the oldest key, and it has already expired
+    shard.set(
+        "d".to_string(),
+        KvValue::Int(0),
+        Some(Duration::from_millis(1)),
+    );
+    thread::sleep(Duration::from_millis(5));
+    // "a" is read three times, so it is used often but was used before b and c
+    shard.set("a".to_string(), KvValue::Int(1), None);
+    for _ in 0..3 {
+        shard.get("a");
+    }
+    shard.set("b".to_string(), KvValue::Int(2), None);
+    shard.set(
+        "c".to_string(),
+        KvValue::Int(3),
+        Some(Duration::from_secs(60)),
+    );
+
+    assert_eq!(shard.get_lru_key(false).as_deref(), Some("a"));
+    assert_eq!(shard.get_lfu_key(false).as_deref(), Some("b"));
+    assert_eq!(shard.get_lru_key(true).as_deref(), Some("c"));
+    assert_eq!(shard.get_lfu_key(true).as_deref(), Some("c"));
+
+    assert!(Shard::new().get_lru_key(false).is_none());
+    assert!(Shard::new().get_lfu_key(true).is_none());
+
+    // a String or Bytes payload of at least 128 bytes can be spilled
+    let big = Shard::new();
+    big.set("s".to_string(), KvValue::String("x".repeat(128)), None);
+    assert!(
+        big.sample_eviction_candidate(false, false, 8)
+            .unwrap()
+            .can_spill
+    );
+
+    let small = Shard::new();
+    small.set("s".to_string(), KvValue::String("x".repeat(127)), None);
+    assert!(
+        !small
+            .sample_eviction_candidate(false, false, 8)
+            .unwrap()
+            .can_spill
+    );
+
+    let bytes = Shard::new();
+    bytes.set("b".to_string(), KvValue::Bytes(vec![0u8; 200]), None);
+    assert!(
+        bytes
+            .sample_eviction_candidate(false, true, 8)
+            .unwrap()
+            .can_spill
+    );
+}
+
+#[test]
+fn try_spill_key_covers_each_refusal() {
+    use crate::persistence::blob_store::BlobStore;
+    use tempfile::TempDir;
+
+    let temp_dir = TempDir::new().unwrap();
+    let store = BlobStore::new(temp_dir.path(), 1024, 0).unwrap();
+    let shard = Shard::new();
+    shard.set("big".to_string(), KvValue::Bytes(vec![1u8; 2048]), None);
+    shard.set("num".to_string(), KvValue::Int(1), None);
+    shard.set(
+        "gone".to_string(),
+        KvValue::Bytes(vec![2u8; 2048]),
+        Some(Duration::from_millis(1)),
+    );
+    thread::sleep(Duration::from_millis(5));
+
+    assert!(!shard.try_spill_key("missing", &store));
+    assert!(!shard.try_spill_key("num", &store));
+    assert!(!shard.try_spill_key("gone", &store));
+
+    assert!(shard.try_spill_key("big", &store));
+    assert_eq!(store.used_disk_bytes(), 2048);
+    assert!(!shard.try_spill_key("big", &store));
+    assert_eq!(
+        shard.get("big").unwrap().value,
+        KvValue::Bytes(vec![1u8; 2048])
+    );
+
+    // the disk quota is full: store_value refuses the payload
+    let quota_dir = TempDir::new().unwrap();
+    let tight = BlobStore::new(quota_dir.path(), 1024, 16).unwrap();
+    let quota_shard = Shard::new();
+    quota_shard.set("q".to_string(), KvValue::Bytes(vec![3u8; 2048]), None);
+    assert!(!quota_shard.try_spill_key("q", &tight));
+
+    // the blob directory is gone: store_value fails with an I/O error
+    let io_dir = TempDir::new().unwrap();
+    let broken = BlobStore::new(io_dir.path(), 1024, 0).unwrap();
+    std::fs::remove_dir_all(io_dir.path().join("blobs")).unwrap();
+    assert!(!quota_shard.try_spill_key("q", &broken));
+}
+
+#[test]
+fn set_falls_back_to_ram_when_blob_write_fails() {
+    use crate::persistence::blob_store::BlobStore;
+    use tempfile::TempDir;
+
+    let temp_dir = TempDir::new().unwrap();
+    let engine = KvEngine::with_shards(1);
+    engine.enable_blob_store(Arc::new(BlobStore::new(temp_dir.path(), 1024, 0).unwrap()));
+    std::fs::remove_dir_all(temp_dir.path().join("blobs")).unwrap();
+
+    let key = KvKey::new("ram").unwrap();
+    engine
+        .set(&key, KvValue::Bytes(vec![4u8; 4096]), None)
+        .unwrap();
+    assert_eq!(engine.spilled_keys(), 0);
+    assert_eq!(engine.get(&key), Some(KvValue::Bytes(vec![4u8; 4096])));
+}
+
+#[test]
+fn eviction_policy_names_round_trip() {
+    assert_eq!(
+        EvictionPolicy::from_str_name(" LRU "),
+        Some(EvictionPolicy::AllKeysLru)
+    );
+    assert_eq!(
+        EvictionPolicy::from_str_name("allkeys-lru"),
+        Some(EvictionPolicy::AllKeysLru)
+    );
+    assert_eq!(
+        EvictionPolicy::from_str_name("volatile-lru"),
+        Some(EvictionPolicy::VolatileLru)
+    );
+    assert_eq!(
+        EvictionPolicy::from_str_name("lfu"),
+        Some(EvictionPolicy::AllKeysLfu)
+    );
+    assert_eq!(
+        EvictionPolicy::from_str_name("allkeys-lfu"),
+        Some(EvictionPolicy::AllKeysLfu)
+    );
+    assert_eq!(
+        EvictionPolicy::from_str_name("none"),
+        Some(EvictionPolicy::NoEviction)
+    );
+    assert_eq!(
+        EvictionPolicy::from_str_name("noeviction"),
+        Some(EvictionPolicy::NoEviction)
+    );
+    assert_eq!(EvictionPolicy::from_str_name("bogus"), None);
+
+    for policy in [
+        EvictionPolicy::AllKeysLru,
+        EvictionPolicy::VolatileLru,
+        EvictionPolicy::AllKeysLfu,
+        EvictionPolicy::NoEviction,
+    ] {
+        assert_eq!(EvictionPolicy::from_str_name(policy.as_str()), Some(policy));
+    }
+    assert_eq!(EvictionPolicy::default(), EvictionPolicy::AllKeysLru);
+}
+
+#[test]
+fn eviction_loop_frees_one_key_for_each_policy() {
+    // 200 keys in 32 shards: the sampler probes more than 16 non-empty shards
+    for policy in [
+        EvictionPolicy::AllKeysLru,
+        EvictionPolicy::AllKeysLfu,
+        EvictionPolicy::VolatileLru,
+    ] {
+        let engine = KvEngine::with_shards(32);
+        for i in 0..200 {
+            engine
+                .set(
+                    &KvKey::new(format!("k{i}")).unwrap(),
+                    KvValue::Int(i),
+                    Some(Duration::from_secs(600)),
+                )
+                .unwrap();
+        }
+        let before = engine.estimate_memory();
+        engine.set_eviction_policy(policy);
+        engine.set_maxmemory(before);
+
+        engine
+            .set(&KvKey::new("new").unwrap(), KvValue::Int(0), None)
+            .unwrap();
+        assert_eq!(engine.evicted_keys(), 1, "policy {}", policy.as_str());
+    }
+}
+
+#[test]
+fn eviction_reports_out_of_memory_when_nothing_is_evictable() {
+    // only an expired key: it uses memory, but it is no candidate
+    let engine = KvEngine::with_shards(1);
+    engine
+        .set(
+            &KvKey::new("old").unwrap(),
+            KvValue::Int(1),
+            Some(Duration::from_millis(1)),
+        )
+        .unwrap();
+    thread::sleep(Duration::from_millis(5));
+    engine.set_maxmemory(1);
+    engine.set_eviction_policy(EvictionPolicy::AllKeysLru);
+    assert!(matches!(
+        engine.set(&KvKey::new("new").unwrap(), KvValue::Int(2), None),
+        Err(KvError::OutOfMemory)
+    ));
+
+    // only keys without a TTL, under volatile-lru
+    let engine = KvEngine::with_shards(1);
+    engine
+        .set(&KvKey::new("plain").unwrap(), KvValue::Int(1), None)
+        .unwrap();
+    engine.set_maxmemory(1);
+    engine.set_eviction_policy(EvictionPolicy::VolatileLru);
+    assert!(matches!(
+        engine.set(&KvKey::new("new").unwrap(), KvValue::Int(2), None),
+        Err(KvError::OutOfMemory)
+    ));
+    assert_eq!(engine.evicted_keys(), 0);
+}
+
+#[test]
+fn eviction_gives_up_after_sixteen_rounds() {
+    let engine = KvEngine::with_shards(1);
+    for i in 0..40 {
+        engine
+            .set(&KvKey::new(format!("g{i}")).unwrap(), KvValue::Int(i), None)
+            .unwrap();
+    }
+    engine.set_maxmemory(1);
+    engine.set_eviction_policy(EvictionPolicy::AllKeysLru);
+
+    assert!(matches!(
+        engine.set(&KvKey::new("new").unwrap(), KvValue::Int(0), None),
+        Err(KvError::OutOfMemory)
+    ));
+    assert_eq!(engine.evicted_keys(), 16);
+}
+
+#[test]
+fn eviction_evicts_a_big_value_when_no_blob_store_is_set() {
+    // a 200-byte String is a spill candidate, but no blob store is set: it is evicted
+    let engine = KvEngine::with_shards(1);
+    engine
+        .set(
+            &KvKey::new("big").unwrap(),
+            KvValue::String("x".repeat(200)),
+            None,
+        )
+        .unwrap();
+    engine.set_maxmemory(engine.estimate_memory());
+
+    engine
+        .set(&KvKey::new("new").unwrap(), KvValue::Int(1), None)
+        .unwrap();
+    assert_eq!(engine.evicted_keys(), 1);
+    assert_eq!(engine.spilled_keys(), 0);
+    assert!(!engine.exists(&KvKey::new("big").unwrap()));
+}
+
+#[test]
+fn used_disk_bytes_is_zero_without_blob_store() {
+    let engine = KvEngine::with_shards(1);
+    assert_eq!(engine.used_disk_bytes(), 0);
+    assert_eq!(engine.evicted_keys(), 0);
+    assert_eq!(engine.spilled_keys(), 0);
+}
