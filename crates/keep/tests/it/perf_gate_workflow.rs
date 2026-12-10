@@ -100,6 +100,23 @@ fn gates_one_core_cells_on_the_four_cpu_runner() {
 }
 
 #[test]
+fn publishes_the_absolute_report() {
+    let text = workflow();
+    assert!(
+        text.contains("name: perf-report"),
+        "no perf-report artifact"
+    );
+    assert!(
+        text.contains("target/perf-report.json"),
+        "the absolute report is not uploaded"
+    );
+    assert!(
+        text.contains("GITHUB_STEP_SUMMARY"),
+        "the report is not in the job summary"
+    );
+}
+
+#[test]
 fn least_privilege_and_pinned_actions() {
     let text = workflow();
     assert!(
